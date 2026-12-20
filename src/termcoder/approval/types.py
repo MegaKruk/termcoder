@@ -31,6 +31,10 @@ class ApprovalRequest:
     detail_kind: str = "text"  # one of: "text", "diff", "command"
     destructive: bool = False
     note: str | None = None
+    # When set, the action must be confirmed every single time: an earlier
+    # "allow this tool for the session" does not cover it and cannot be given
+    # for it. Used for commands that run on the host without a sandbox.
+    always_ask: bool = False
 
 
 @dataclass

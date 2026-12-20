@@ -6,13 +6,17 @@ files. Languages are supported by dropping a ``<query>-tags.scm`` file into
 the ``queries`` directory and mapping file extensions to it below; adding a
 language never requires code changes elsewhere.
 
-The query API differs across py-tree-sitter versions, so a small shim prefers
-the modern Query/QueryCursor interface and falls back to the older
-``language.query`` form.
+Grammars come from the official per-language wheels (tree-sitter-python and
+so on), each of which bundles its compiled parser. Nothing is downloaded at
+runtime, which is why they are used instead of an all-in-one language pack:
+current pack releases fetch parsers from the network on first use, and
+termcoder has to work offline.
 """
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -45,6 +49,21 @@ LANGUAGES: dict[str, tuple[str, str]] = {
 }
 
 
+# Maps a tree-sitter language name to (grammar module, function returning the
+# language pointer). Each module is its own small wheel with a bundled parser.
+GRAMMARS: dict[str, tuple[str, str]] = {
+    "python": ("tree_sitter_python", "language"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "go": ("tree_sitter_go", "language"),
+    "rust": ("tree_sitter_rust", "language"),
+    "java": ("tree_sitter_java", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+}
+
+
 @dataclass(frozen=True)
 class Tag:
     """One symbol definition or reference in a source file."""
@@ -63,13 +82,16 @@ def detect_language(path: Path) -> str | None:
 
 
 def tree_sitter_available() -> bool:
-    """True when the tree-sitter runtime and grammar pack can be imported."""
+    """True when the tree-sitter runtime and at least one grammar are installed."""
     try:
-        import tree_sitter  # noqa: F401
-        import tree_sitter_language_pack  # noqa: F401
-    except Exception:
+        if importlib.util.find_spec("tree_sitter") is None:
+            return False
+        return any(
+            importlib.util.find_spec(module) is not None
+            for module, _ in GRAMMARS.values()
+        )
+    except (ImportError, ValueError):
         return False
-    return True
 
 
 @lru_cache(maxsize=None)
@@ -79,32 +101,25 @@ def _query_source(query_file: str) -> str:
 
 @lru_cache(maxsize=None)
 def _language_and_query(language: str, query_file: str):
-    """Load and cache the parser, language object and compiled query."""
-    from tree_sitter_language_pack import get_language, get_parser
+    """Load and cache the parser and compiled query for one language.
 
-    lang = get_language(language)
-    parser = get_parser(language)
-    source = _query_source(query_file)
-    try:
-        from tree_sitter import Query
+    Raises when the grammar wheel for the language is not installed; the
+    caller treats that as "no tags for this file".
+    """
+    from tree_sitter import Language, Parser, Query
 
-        query = Query(lang, source)
-    except ImportError:
-        query = lang.query(source)
-    return parser, query
+    module_name, function_name = GRAMMARS[language]
+    module = importlib.import_module(module_name)
+    lang = Language(getattr(module, function_name)())
+    return Parser(lang), Query(lang, _query_source(query_file))
 
 
 def _run_captures(query, root) -> list[tuple[object, str]]:
-    """Run a query and normalize captures to (node, capture_name) pairs."""
-    try:
-        from tree_sitter import QueryCursor
+    """Run a query and return its captures as (node, capture_name) pairs."""
+    from tree_sitter import QueryCursor
 
-        captures = QueryCursor(query).captures(root)
-    except ImportError:
-        captures = query.captures(root)
-    if isinstance(captures, dict):
-        return [(node, name) for name, nodes in captures.items() for node in nodes]
-    return [(node, name) for node, name in captures]
+    captures = QueryCursor(query).captures(root)
+    return [(node, name) for name, nodes in captures.items() for node in nodes]
 
 
 def extract_tags(source: bytes, path: Path, rel_path: str) -> list[Tag]:

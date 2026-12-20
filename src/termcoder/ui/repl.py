@@ -9,18 +9,33 @@ which keeps every other module small and independent.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import FileHistory
 
+from .. import __version__
 from ..agent.loop import Agent
 from ..agent.system_prompt import build_system_prompt
 from ..config import AppConfig
 from ..context import ContextManager, TokenCounter
 from ..errors import ConfigError, ProviderError, TermcoderError
-from ..mcp import MCPClient, register_mcp_tools
+from ..approval.types import ApprovalRequest
+from ..mcp import (
+    MCPClient,
+    MCPConnectionError,
+    MCPTrustStore,
+    diff_tools,
+    namespaced_tool_name,
+    register_mcp_tools,
+    sync_server_tools,
+)
+from ..mcp.tools import clean_server_text
 from ..memory.loader import ProjectMemory, load_project_memory
 from ..platform_info import detect_platform
+from ..providers.capabilities import ModelCapabilities, ollama_capabilities
 from ..providers.llm_client import LLMClient
 from ..providers.usage import UsageTracker
 from ..remote import (
@@ -32,7 +47,11 @@ from ..remote import (
     remote_available,
 )
 from ..repomap.builder import RepoMapBuilder, RepoMapResult
-from ..sandbox.runner import build_command_runner
+from ..sandbox.runner import (
+    HOST_EXECUTION_NOTICE,
+    HostCommandRunner,
+    build_command_runner,
+)
 from ..semantic import SemanticIndex, lancedb_available
 from ..sessions.store import SessionStore
 from ..skills import SkillRegistry
@@ -45,25 +64,30 @@ from .broadcast import BroadcastingRenderer
 from .interruptible import CancelToken, PromptInterrupted, prompt_interruptible
 from .renderer import Renderer
 
-_HELP = """Commands:
-  /help                Show this help.
-  /new                 Start a new chat session.
-  /sessions            List chat sessions for this workspace.
-  /resume <id>         Resume a previous session by id.
-  /model [name]        Show the active model, or switch to another configured one.
-  /compact [focus]     Summarize older turns now to free context space.
-  /usage               Show token and cost usage for this session.
-  /map [refresh]       Show the repository map, or rebuild it from the files.
-  /memory [reload]     Show the project memory file, or reload it from disk.
-  /skills              List the loaded skills.
-  /index               Rebuild the semantic search index (when enabled).
-  /undo                Revert the file changes from the most recent turn.
-  /thinking            Toggle live display of the model's reasoning tokens.
-  /remote              Show the remote control status and phone URL.
-  /tools               List the available tools.
-  /clear               Clear the screen.
-  /exit, /quit         Leave termcoder.
-"""
+_MIN_TOOL_RESULT_CHARS = 6_000
+_MAX_TOOL_RESULT_CHARS = 100_000
+
+
+@dataclass(frozen=True)
+class SlashCommand:
+    """One in-chat command: how it is typed, what it does, and its handler.
+
+    Help is generated from these entries, so the help text and the dispatch
+    table cannot drift apart. ``handler`` receives the text after the command
+    name and returns True only when the session should end.
+    """
+
+    usage: str
+    description: str
+    handler: Callable[[str], bool | None]
+    aliases: tuple[str, ...] = ()
+    # Commands that lower a safety barrier are only accepted from the keyboard
+    # of the machine they affect, never from a remote client.
+    terminal_only: bool = False
+
+    @property
+    def name(self) -> str:
+        return self.usage.split()[0]
 
 
 class Repl:
@@ -77,8 +101,11 @@ class Repl:
         self._show_thinking = config.show_thinking
         self._busy = False
         self._remote_server = None
+        self._command_output = config.command_output
         self._renderer = BroadcastingRenderer(
-            self._bus, thinking_visible=lambda: self._show_thinking
+            self._bus,
+            thinking_visible=lambda: self._show_thinking,
+            command_output=lambda: self._command_output,
         )
         self._prompt = PromptSession(history=FileHistory(str(config.history_path)))
         self._approver = ConsoleApprover(
@@ -96,6 +123,9 @@ class Repl:
             semantic_index=self._semantic_index,
         )
         self._mcp_client: MCPClient | None = None
+        self._mcp_change_notified: set[str] = set()
+        self._capabilities: dict[str, ModelCapabilities | None] = {}
+        self._no_reasoning_notified: set[str] = set()
         self._mcp_tool_count = self._connect_mcp_servers()
         self._context = ToolContext(
             workspace=self._workspace,
@@ -115,12 +145,18 @@ class Repl:
         self._snapshots = self._build_snapshots()
         self._context.snapshots = self._snapshots
         self._agent = self._build_agent()
+        self._commands = self._build_commands()
 
     def run(self) -> None:
         """Start the main input loop."""
         self._renderer.banner(
-            self._config.workspace, self._llm.model_name, sandbox=self._sandbox_label()
+            self._config.workspace,
+            self._llm.model_name,
+            sandbox=self._sandbox_label(),
+            version=__version__,
         )
+        self._warn_if_unsandboxed()
+        self._report_model_limits()
         self._maybe_auto_index()
         self._show_understanding_status()
         self._start_remote()
@@ -157,7 +193,7 @@ class Repl:
                 self._echo_remote_input(line)
             done = False
             if line.startswith("/"):
-                done = self._handle_command(line)
+                done = self._handle_command(line, source)
             else:
                 self._run_turn(line)
             self._bus.publish(TurnEndedEvent())
@@ -178,7 +214,7 @@ class Repl:
             cancel = CancelToken()
             remove = self._bus.add_input_listener(cancel.trip)
             try:
-                line = prompt_interruptible(self._prompt, "you> ", cancel)
+                line = prompt_interruptible(self._prompt, self._input_prompt(), cancel)
             except PromptInterrupted:
                 continue
             except EOFError:
@@ -189,6 +225,16 @@ class Repl:
                 remove()
             return ("terminal", line)
 
+    def _input_prompt(self) -> FormattedText:
+        """The styled prompt shown while waiting for the user's message."""
+        return FormattedText(
+            [
+                ("", "\n"),
+                ("bold ansicyan", "you"),
+                ("ansicyan", f" {self._renderer.glyphs.prompt} "),
+            ]
+        )
+
     def _echo_remote_input(self, line: str) -> None:
         """Show a remotely sent message on the terminal.
 
@@ -196,7 +242,8 @@ class Repl:
         already learn about the message from its user_message event.
         """
         self._renderer.console.print(
-            f"you (phone)> {line}", style="cyan", markup=False, highlight=False
+            f"\nyou (phone) {self._renderer.glyphs.prompt} {line}",
+            style="cyan", markup=False, highlight=False,
         )
 
     def _close(self) -> None:
@@ -209,7 +256,9 @@ class Repl:
             self._mcp_client = None
 
     def _run_turn(self, line: str) -> None:
+        self._note_mcp_tool_changes()
         self._usage.begin_turn()
+        reasoning_before = self._renderer.thinking_chars_received
         self._busy = True
         try:
             self._agent.run_turn(line)
@@ -227,11 +276,91 @@ class Repl:
             self._busy = False
             if self._config.show_usage and self._usage.turn.calls:
                 self._renderer.usage(self._usage.turn, self._usage.session)
+            if self._renderer.thinking_chars_received == reasoning_before:
+                self._note_missing_reasoning()
 
     def _sandbox_label(self) -> str:
+        if not self._config.allow_run_command:
+            return "disabled"
         if self._runner.is_sandboxed:
-            return f"{self._runner.backend} container"
-        return "host (no sandbox)"
+            network = "network on" if self._config.sandbox.network else "no network"
+            return f"{self._runner.backend} sandbox ({network})"
+        return "this machine (no sandbox)"
+
+    # Sandbox bypass
+
+    def _host_notice(self, fallback: bool = False) -> None:
+        """Show the warning that commands run on the host without a sandbox."""
+        lines = list(HOST_EXECUTION_NOTICE)
+        if fallback:
+            lines[0] = (
+                "No container engine (Podman or Docker) was found, so commands "
+                "the agent runs execute directly on this machine."
+            )
+            lines[-1] = (
+                "Install rootless Podman or Docker to get the sandbox back, or "
+                "set allow_run_command = false to remove the command tool."
+            )
+        self._renderer.notice("Sandbox off: commands run on this machine", lines)
+
+    def _warn_if_unsandboxed(self) -> None:
+        if not self._config.allow_run_command or self._runner.is_sandboxed:
+            return
+        requested = (self._config.sandbox.backend or "auto").lower() == "host"
+        self._host_notice(fallback=not requested)
+
+    def _set_runner(self, runner) -> None:
+        """Swap the command runner everywhere it is used."""
+        self._runner = runner
+        self._tools.get("run_command").set_runner(runner)
+        # The system prompt tells the model which shell its commands run in,
+        # and that changes with the runner.
+        self._rebuild_prompt_dependents()
+
+    def _cmd_sandbox(self, argument: str = "") -> None:
+        """Report where commands run, or switch between sandbox and host."""
+        if not self._config.allow_run_command:
+            self._renderer.info(
+                "The command tool is disabled (allow_run_command = false), so "
+                "there is nothing to sandbox."
+            )
+            return
+        choice = argument.strip().lower()
+        if not choice:
+            self._renderer.info(f"Commands run in: {self._sandbox_label()}.")
+            self._renderer.status(self._runner.describe())
+            hint = "off" if self._runner.is_sandboxed else "on"
+            self._renderer.status(f"Switch with /sandbox {hint}.")
+            return
+        if choice == "off":
+            if self._runner.is_sandboxed:
+                self._set_runner(HostCommandRunner(self._config.workspace))
+            self._host_notice()
+            return
+        if choice == "on":
+            if self._runner.is_sandboxed:
+                self._renderer.info(f"Already sandboxed: {self._sandbox_label()}.")
+                return
+            settings = self._config.sandbox
+            if (settings.backend or "auto").lower() == "host":
+                settings = replace(settings, backend="auto")
+            try:
+                runner = build_command_runner(settings, self._config.workspace)
+            except ConfigError as exc:
+                self._renderer.error(str(exc))
+                return
+            if not runner.is_sandboxed:
+                self._renderer.warning(
+                    "Cannot switch the sandbox on: no container engine (Podman "
+                    "or Docker) was found. Commands still run on this machine."
+                )
+                return
+            self._set_runner(runner)
+            self._renderer.info(
+                f"Sandbox on: commands run in the {self._sandbox_label()}."
+            )
+            return
+        self._renderer.warning("Usage: /sandbox, /sandbox on or /sandbox off.")
 
     # Remote control (Phase 6)
 
@@ -287,8 +416,102 @@ class Repl:
         self._bus.publish(ThinkingVisibilityEvent(enabled=self._show_thinking))
         state = "on" if self._show_thinking else "off"
         self._renderer.status(f"thinking display: {state}")
+        if self._show_thinking:
+            self._explain_empty_reasoning_up_front()
 
-    def _cmd_remote(self) -> None:
+    # What the active model can do
+
+    def _model_capabilities(self) -> ModelCapabilities | None:
+        """Capabilities of the active model when it is a local Ollama model.
+
+        Looked up once per model and remembered, including a failed lookup, so
+        an unreachable server is not queried again on every turn.
+        """
+        model = self._config.model()
+        if model.model not in self._capabilities:
+            self._capabilities[model.model] = ollama_capabilities(model)
+        return self._capabilities[model.model]
+
+    def _why_no_reasoning(self) -> str | None:
+        """Explain up front why the reasoning display will stay empty, if known."""
+        capabilities = self._model_capabilities()
+        if capabilities is None or capabilities.thinking:
+            return None
+        name = self._config.model().ollama_model_name()
+        return (
+            f"note: {name} is not a reasoning model (Ollama lists no 'thinking' "
+            "capability for it), so there is no reasoning to show. Models that "
+            "do reason include qwen3, gpt-oss and deepseek-r1."
+        )
+
+    def _note_missing_reasoning(self) -> None:
+        """After a turn with the display on but no reasoning, say why, once.
+
+        An empty reasoning display looks like a bug. Usually the model simply
+        sent none: it does not reason, or it is a cloud model that only
+        returns reasoning when asked to.
+        """
+        if not self._show_thinking or not self._usage.turn.calls:
+            return
+        model = self._config.model()
+        if model.model in self._no_reasoning_notified:
+            return
+        self._no_reasoning_notified.add(model.model)
+        reason = self._why_no_reasoning()
+        if reason is None:
+            if model.is_ollama():
+                reason = (
+                    f"note: {model.ollama_model_name()} sent no reasoning this "
+                    "turn. Check that it is a reasoning model with: ollama show "
+                    f"{model.ollama_model_name()}"
+                )
+            elif not model.reasoning_effort:
+                reason = (
+                    f"note: {model.model} sent no reasoning this turn. Cloud "
+                    "models return reasoning only when asked: set "
+                    f'reasoning_effort = "medium" under [models.{model.name}] in '
+                    ".termcoder/config.toml."
+                )
+            else:
+                reason = (
+                    f"note: {model.model} sent no reasoning this turn; this "
+                    "provider does not expose it for this model."
+                )
+        self._renderer.status(reason)
+
+    def _report_model_limits(self) -> None:
+        """Warn at startup about things the active model cannot do."""
+        capabilities = self._model_capabilities()
+        if capabilities is None:
+            return
+        model = self._config.model()
+        name = model.ollama_model_name()
+        if not capabilities.tools:
+            self._renderer.warning(
+                f"{name} does not support tool calling (Ollama lists no 'tools' "
+                "capability for it), so it cannot read files, edit or run "
+                "commands here. Pick a tool-capable model with /model or in "
+                "config."
+            )
+        limit = capabilities.context_length
+        if limit and model.context_window and model.context_window > limit:
+            self._renderer.warning(
+                f"context_window is set to {model.context_window} but {name} "
+                f"supports at most {limit} tokens. Lower context_window for this "
+                "model in config."
+            )
+        if self._show_thinking:
+            self._explain_empty_reasoning_up_front()
+
+    def _explain_empty_reasoning_up_front(self) -> None:
+        """Say now, once per model, if the model is known not to reason."""
+        model = self._config.model().model
+        reason = self._why_no_reasoning()
+        if reason and model not in self._no_reasoning_notified:
+            self._no_reasoning_notified.add(model)
+            self._renderer.status(reason)
+
+    def _cmd_remote(self, _: str = "") -> None:
         """Report the remote server status and the address to open."""
         if self._remote_server is not None:
             self._renderer.info(f"Remote control is on: {self._remote_server.url}")
@@ -361,16 +584,168 @@ class Repl:
     def _connect_mcp_servers(self) -> int:
         """Connect configured MCP servers and register their tools.
 
-        Returns the number of tools registered. A failure to reach one server
-        is reported and skipped so the session still starts.
+        Returns the number of tools registered. A server is only started once
+        the user has approved its exact definition; a failure to reach one
+        server is reported and skipped so the session still starts.
         """
-        servers = [server for server in self._config.mcp_servers if server.enabled]
+        servers = [
+            server
+            for server in self._config.mcp_servers
+            if server.enabled and self._mcp_server_approved(server)
+        ]
         if not servers:
             return 0
-        self._mcp_client = MCPClient()
+        self._mcp_client = MCPClient(log_dir=self._config.cache_dir / "logs")
         return register_mcp_tools(
             self._tools, self._mcp_client, servers, self._renderer.status
         )
+
+    def _mcp_server_approved(self, server) -> bool:
+        """Ask before starting a server whose definition is new or has changed.
+
+        The config file lives in the workspace, which may be a repository from
+        someone else, and starting a server runs its command on this machine
+        outside the sandbox. Approval is remembered per workspace and lapses
+        as soon as the definition changes.
+        """
+        store = MCPTrustStore()
+        if store.is_trusted(self._config.workspace, server):
+            return True
+        outcome = self._approver.request(
+            ApprovalRequest(
+                tool_name=f"mcp-server:{server.name}",
+                summary=(
+                    f"Start MCP server '{server.name}' (new or changed in "
+                    ".termcoder/config.toml)"
+                ),
+                detail=server.launch_description(),
+                detail_kind="text",
+                destructive=True,
+                always_ask=True,
+                note=(
+                    "Starting this server runs the command above on your machine, "
+                    "outside the sandbox, and gives the agent its tools. Approve "
+                    "only if you trust it. You will not be asked again unless "
+                    "its definition changes."
+                ),
+            )
+        )
+        if not outcome.approved:
+            self._renderer.status(f"MCP: '{server.name}' was not started.")
+            return False
+        store.trust(self._config.workspace, server)
+        return True
+
+    def _mcp_instructions(self) -> dict[str, str]:
+        """Usage notes each connected server supplied, cleaned for the prompt."""
+        if self._mcp_client is None:
+            return {}
+        return {
+            status.name: clean_server_text(status.instructions, 4000)
+            for status in self._mcp_client.servers()
+            if status.instructions
+        }
+
+    def _note_mcp_tool_changes(self) -> None:
+        """Tell the user once when a server announces that its tools changed."""
+        if self._mcp_client is None:
+            return
+        for name in self._mcp_client.servers_with_changed_tools():
+            if name in self._mcp_change_notified:
+                continue
+            self._mcp_change_notified.add(name)
+            self._renderer.warning(
+                f"MCP server '{name}' reports that its tools changed. The "
+                "definitions you started with stay in use until you run "
+                "/mcp refresh, which shows what changed."
+            )
+
+    def _cmd_mcp(self, argument: str = "") -> None:
+        """List MCP servers, or reload their tool definitions."""
+        choice = argument.strip().lower()
+        if choice not in ("", "refresh"):
+            self._renderer.warning("Usage: /mcp or /mcp refresh.")
+            return
+        if self._mcp_client is None:
+            self._renderer.info(
+                "No MCP servers are connected. Add [[mcp_servers]] entries to "
+                ".termcoder/config.toml."
+            )
+            return
+        if choice == "refresh":
+            self._refresh_mcp_servers()
+        rows = []
+        for status in self._mcp_client.servers():
+            if not status.connected:
+                state = "disconnected"
+            elif status.tools_changed:
+                state = "tools changed"
+            else:
+                state = "connected"
+            count = len(
+                [t for t in self._tools if getattr(t, "server", None) == status.name]
+            )
+            rows.append(
+                (
+                    status.name,
+                    status.transport,
+                    status.protocol_version or "-",
+                    state,
+                    f"{count} tool(s)",
+                )
+            )
+        self._renderer.table(
+            rows, headers=("server", "transport", "protocol", "status", "tools")
+        )
+
+    def _refresh_mcp_servers(self) -> None:
+        """Reload every server's tools, reconnecting dropped ones.
+
+        Reports what was added, removed or redefined. A redefined tool loses
+        any "allow for the session" approval, since that approval was given
+        for the old definition.
+        """
+        client = self._mcp_client
+        changed_anything = False
+        for status in list(client.servers()):
+            config = client.config_of(status.name)
+            try:
+                if status.connected:
+                    tools, changes = client.refresh(status.name)
+                else:
+                    before = list(status.tools)
+                    tools = client.connect(config)
+                    changes = diff_tools(before, tools)
+                    self._renderer.status(f"MCP: reconnected '{status.name}'")
+            except MCPConnectionError as exc:
+                self._renderer.error(f"MCP: {exc}")
+                continue
+            self._mcp_change_notified.discard(status.name)
+            sync_server_tools(self._tools, client, config, tools, self._renderer.status)
+            if not changes:
+                self._renderer.status(f"MCP: '{status.name}' tools are unchanged.")
+                continue
+            changed_anything = True
+            for label, names in (
+                ("added", changes.added),
+                ("removed", changes.removed),
+                ("redefined", changes.changed),
+            ):
+                if names:
+                    self._renderer.warning(
+                        f"MCP: '{status.name}' {label}: {', '.join(names)}"
+                    )
+            self._approver.forget(
+                namespaced_tool_name(status.name, name)
+                for name in (*changes.changed, *changes.removed)
+            )
+        if changed_anything:
+            self._renderer.status(
+                "Review redefined tools before approving them again (/tools lists "
+                "them)."
+            )
+        # The system prompt lists the tool names and the servers' notes.
+        self._rebuild_prompt_dependents()
 
     def _build_repo_map(self) -> RepoMapResult | None:
         settings = self._config.repomap
@@ -396,6 +771,8 @@ class Repl:
             repo_map=map_text,
             skill_catalog=self._skills.catalog(),
             shell_family=platform_info.shell_family(),
+            command_environment=self._runner.environment_for_model(),
+            mcp_instructions=self._mcp_instructions(),
         )
 
     def _show_understanding_status(self) -> None:
@@ -451,7 +828,18 @@ class Repl:
             system_prompt=self._system_prompt,
             max_iterations=self._config.max_tool_iterations,
             context_manager=self._context_manager,
+            max_tool_result_chars=self._max_tool_result_chars(),
         )
+
+    def _max_tool_result_chars(self) -> int:
+        """How large one tool result may be for the active model.
+
+        A quarter of the context window (at roughly four characters a token),
+        so one result can never crowd out the rest of the conversation, within
+        fixed lower and upper bounds.
+        """
+        window = self._config.model().context_window or 32_000
+        return max(_MIN_TOOL_RESULT_CHARS, min(_MAX_TOOL_RESULT_CHARS, window))
 
     def _rebuild_prompt_dependents(self) -> None:
         """Recompose the prompt and rebuild what depends on its size."""
@@ -466,64 +854,165 @@ class Repl:
         self._context.snapshots = self._snapshots
         self._agent = self._build_agent()
 
-    def _handle_command(self, line: str) -> bool:
-        parts = line.split(maxsplit=1)
-        command = parts[0].lower()
-        argument = parts[1].strip() if len(parts) > 1 else ""
+    def _build_commands(self) -> list[SlashCommand]:
+        """Declare every slash command once, in the order /help lists them."""
+        return [
+            SlashCommand("/help", "Show this help.", self._cmd_help),
+            SlashCommand("/new", "Start a new chat session.", self._cmd_new),
+            SlashCommand(
+                "/sessions", "List chat sessions for this workspace.",
+                self._cmd_sessions,
+            ),
+            SlashCommand(
+                "/resume <id>", "Resume a previous session by id.", self._cmd_resume
+            ),
+            SlashCommand(
+                "/model [name]",
+                "Show the active model, or switch to another configured one.",
+                self._cmd_model,
+            ),
+            SlashCommand(
+                "/compact [focus]",
+                "Summarize older turns now to free context space.",
+                self._cmd_compact,
+            ),
+            SlashCommand(
+                "/usage", "Show token and cost usage for this session.",
+                self._cmd_usage,
+            ),
+            SlashCommand(
+                "/map [refresh]",
+                "Show the repository map, or rebuild it from the files.",
+                self._cmd_map,
+            ),
+            SlashCommand(
+                "/memory [reload|section]",
+                "Show the project memory file or one section, or reload it.",
+                self._cmd_memory,
+            ),
+            SlashCommand("/skills", "List the loaded skills.", self._cmd_skills),
+            SlashCommand(
+                "/index", "Rebuild the semantic search index (when enabled).",
+                self._cmd_index,
+            ),
+            SlashCommand(
+                "/undo", "Revert the file changes from the most recent turn.",
+                self._cmd_undo,
+            ),
+            SlashCommand(
+                "/thinking",
+                "Toggle live display of the model's reasoning tokens.",
+                self._cmd_thinking,
+            ),
+            SlashCommand(
+                "/output [on|off|head N|tail N|all]",
+                "Toggle showing command output, or set how much of it to show.",
+                self._cmd_output,
+            ),
+            SlashCommand(
+                "/sandbox [on|off]",
+                "Show where commands run; 'off' runs them on this machine "
+                "without the sandbox, 'on' switches back.",
+                self._cmd_sandbox,
+                terminal_only=True,
+            ),
+            SlashCommand(
+                "/remote", "Show the remote control status and phone URL.",
+                self._cmd_remote,
+            ),
+            SlashCommand(
+                "/mcp [refresh]",
+                "List MCP servers, or reload their tools and show what changed.",
+                self._cmd_mcp,
+            ),
+            SlashCommand("/tools", "List the available tools.", self._cmd_tools),
+            SlashCommand("/clear", "Clear the screen.", self._cmd_clear),
+            SlashCommand(
+                "/exit", "Leave termcoder (also /quit).", self._cmd_exit,
+                aliases=("/quit",),
+            ),
+        ]
 
-        if command in {"/exit", "/quit"}:
-            return True
-        if command == "/help":
-            self._renderer.plain(_HELP)
-        elif command == "/new":
-            self._cmd_new()
-        elif command == "/sessions":
-            self._cmd_sessions()
-        elif command == "/resume":
-            self._cmd_resume(argument)
-        elif command == "/model":
-            self._cmd_model(argument)
-        elif command == "/compact":
-            self._cmd_compact(argument)
-        elif command == "/usage":
-            self._renderer.usage_report(self._usage.session)
-        elif command == "/map":
-            self._cmd_map(argument)
-        elif command == "/memory":
-            self._cmd_memory(argument)
-        elif command == "/skills":
-            self._cmd_skills()
-        elif command == "/index":
-            self._cmd_index()
-        elif command == "/undo":
-            self._cmd_undo()
-        elif command == "/thinking":
-            self._set_thinking(not self._show_thinking)
-        elif command == "/remote":
-            self._cmd_remote()
-        elif command == "/tools":
-            self._cmd_tools()
-        elif command == "/clear":
-            self._renderer.console.clear()
-        else:
-            self._renderer.warning(f"Unknown command: {command}. Try /help.")
+    def _handle_command(self, line: str, source: str = "terminal") -> bool:
+        parts = line.split(maxsplit=1)
+        name = parts[0].lower()
+        argument = parts[1].strip() if len(parts) > 1 else ""
+        for command in self._commands:
+            if name == command.name or name in command.aliases:
+                if command.terminal_only and source != "terminal":
+                    self._renderer.warning(
+                        f"{command.name} can only be used from the terminal, "
+                        "not from a remote client."
+                    )
+                    return False
+                return bool(command.handler(argument))
+        self._renderer.warning(f"Unknown command: {name}. Try /help.")
         return False
 
-    def _cmd_new(self) -> None:
+    def _cmd_help(self, _: str = "") -> None:
+        self._renderer.table(
+            [(command.usage, command.description) for command in self._commands],
+            title="Commands",
+        )
+
+    def _cmd_exit(self, _: str = "") -> bool:
+        return True
+
+    def _cmd_usage(self, _: str = "") -> None:
+        self._renderer.usage_report(self._usage.session)
+
+    def _cmd_thinking(self, _: str = "") -> None:
+        self._set_thinking(not self._show_thinking)
+
+    def _cmd_output(self, argument: str = "") -> None:
+        """Switch command output display on or off, or change its limits.
+
+        With no argument the display is toggled. ``head N`` and ``tail N`` set
+        how many characters to show from the start and the end of each stream
+        (0 drops that end), and ``all`` removes the limit; each of those also
+        switches the display on.
+        """
+        current = self._command_output
+        words = argument.lower().split()
+        if not words:
+            updated = replace(current, show=not current.show)
+        elif words == ["on"] or words == ["off"]:
+            updated = replace(current, show=words[0] == "on")
+        elif words == ["all"]:
+            updated = replace(current, show=True, head_chars=0, tail_chars=0)
+        elif len(words) == 2 and words[0] in ("head", "tail") and words[1].isdigit():
+            field_name = f"{words[0]}_chars"
+            updated = replace(current, show=True, **{field_name: int(words[1])})
+        else:
+            self._renderer.warning(
+                "Usage: /output, /output on, /output off, /output head <N>, "
+                "/output tail <N>, or /output all."
+            )
+            return
+        self._command_output = updated
+        self._renderer.status(f"command output: {updated.describe()}")
+
+    def _cmd_clear(self, _: str = "") -> None:
+        self._renderer.console.clear()
+
+    def _cmd_new(self, _: str = "") -> None:
         self._session = self._store.create(model=self._config.active_model)
         self._rebind_session()
         self._renderer.info(f"Started a new session ({self._session.meta.id}).")
 
-    def _cmd_sessions(self) -> None:
+    def _cmd_sessions(self, _: str = "") -> None:
         sessions = self._store.list()
         if not sessions:
             self._renderer.info("No sessions yet.")
             return
-        for meta in sessions:
-            marker = "*" if meta.id == self._session.meta.id else " "
-            self._renderer.plain(
-                f"{marker} {meta.id}  {meta.model:10s}  {meta.title}"
-            )
+        current = self._session.meta.id
+        self._renderer.table(
+            [
+                (meta.id, meta.model, meta.title, "current" if meta.id == current else "")
+                for meta in sessions
+            ],
+            headers=("id", "model", "title", ""),
+        )
 
     def _cmd_resume(self, session_id: str) -> None:
         if not session_id:
@@ -542,9 +1031,15 @@ class Repl:
 
     def _cmd_model(self, name: str) -> None:
         if not name:
-            self._renderer.info(f"Active model: {self._config.active_model}")
-            available = ", ".join(sorted(self._config.models))
-            self._renderer.plain(f"Available: {available}")
+            active = self._config.active_model
+            self._renderer.table(
+                [
+                    (key, model.model, "active" if key == active else "")
+                    for key, model in sorted(self._config.models.items())
+                ],
+                headers=("name", "model", ""),
+                title="Models (switch with /model <name>)",
+            )
             return
         try:
             self._config = self._config.with_active_model(name)
@@ -556,6 +1051,7 @@ class Repl:
         self._session.set_model(name)
         self._agent = self._build_agent()
         self._renderer.info(f"Switched to model '{name}'.")
+        self._report_model_limits()
 
     def _cmd_compact(self, instructions: str) -> None:
         try:
@@ -570,7 +1066,7 @@ class Repl:
             return
         self._renderer.compacted(result)
 
-    def _cmd_undo(self) -> None:
+    def _cmd_undo(self, _: str = "") -> None:
         if not self._config.enable_undo:
             self._renderer.warning(
                 "Undo is turned off in configuration (set enable_undo = true)."
@@ -642,12 +1138,19 @@ class Repl:
             self._renderer.status(f"sections: {outline}")
         self._renderer.plain(self._memory.text)
 
-    def _cmd_tools(self) -> None:
-        for tool in self._tools:
-            kind = "read-only" if tool.is_read_only else "needs approval"
-            self._renderer.plain(f"  {tool.name:16s} {kind}")
+    def _cmd_tools(self, _: str = "") -> None:
+        self._renderer.table(
+            [
+                (
+                    tool.name,
+                    "runs without asking" if tool.is_read_only else "needs approval",
+                )
+                for tool in self._tools
+            ],
+            headers=("tool", "access"),
+        )
 
-    def _cmd_skills(self) -> None:
+    def _cmd_skills(self, _: str = "") -> None:
         if len(self._skills) == 0:
             directories = ", ".join(self._config.skills.directories) or "(none)"
             self._renderer.info(
@@ -655,12 +1158,15 @@ class Repl:
                 f"directories: {directories}."
             )
             return
-        self._renderer.info(f"{len(self._skills)} skill(s) loaded:")
-        for name in self._skills.names():
-            skill = self._skills.get(name)
-            self._renderer.plain(f"  {name}: {skill.description}")
+        self._renderer.table(
+            [
+                (name, self._skills.get(name).description)
+                for name in self._skills.names()
+            ],
+            title=f"{len(self._skills)} skill(s) loaded",
+        )
 
-    def _cmd_index(self) -> None:
+    def _cmd_index(self, _: str = "") -> None:
         if self._semantic_index is None:
             if not self._config.semantic_search.enabled:
                 self._renderer.info(

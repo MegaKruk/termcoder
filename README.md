@@ -135,10 +135,16 @@ Token economy:
   - Local (default, recommended for privacy): Ollama running with a
     tool-capable model. For example:
     ```
-    ollama pull llama3.1
+    ollama pull qwen3-coder:30b
     ```
-    The model must support tool or function calling. llama3.1 does.
-  - Cloud (optional): set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
+    That is the built-in default and needs roughly 20 GB of memory. On a
+    smaller machine pull a smaller model (for example `qwen3:8b` or
+    `devstral-small-2`) and name it under `[models.ollama]` in the config. The
+    model must support tool calling; termcoder checks this at startup and
+    tells you if the model cannot.
+  - Cloud (optional): set `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or
+    `GEMINI_API_KEY` and pick the model with `--model openai`, `anthropic` or
+    `gemini`.
 - Optional: ripgrep (`rg`) on your PATH for faster search. Without it, a
   built-in Python scanner is used.
 - Optional but recommended: a rootless container engine for the command
@@ -148,11 +154,13 @@ Token economy:
   host.
 - Optional: tiktoken for a closer token estimate used by compaction. Without it,
   a character-based estimate is used. Install with `pip install -e ".[tokenizers]"`.
-- The repository map uses tree-sitter and tree-sitter-language-pack, which are
-  installed automatically with termcoder. The language pack is pinned below
-  1.0 on purpose: newer releases download parsers from the network at runtime,
-  which conflicts with offline use and the privacy-first principle. The 0.x
-  line bundles every parser inside the wheel.
+- The repository map uses tree-sitter with one grammar package per language
+  (Python, JavaScript, TypeScript, Go, Rust, Java, C, C++), installed
+  automatically with termcoder. Each package carries its compiled parser, so
+  nothing is downloaded at runtime. The all-in-one tree-sitter-language-pack
+  is avoided on purpose: its current releases fetch parsers from the network
+  on first use, which conflicts with offline use and the privacy-first
+  principle.
 - The MCP client (the `mcp` package) is installed automatically with termcoder.
   Individual MCP servers are separate programs you install yourself, often run
   with `uvx` or `npx`; you only need them if you configure any.
@@ -168,15 +176,76 @@ Token economy:
 
 ## Install
 
-From the project root:
+termcoder needs Python 3.14 or newer. The recommended way to install it as a
+global command is pipx, which gives it its own isolated environment. The steps
+are the same on Linux and Windows 11; only the first one differs.
+
+1. Install pipx, once.
+
+   Linux (use your distribution's package, for example):
+
+   ```
+   sudo pacman -S python-pipx        # Arch, Manjaro
+   sudo apt install pipx             # Debian, Ubuntu
+   pipx ensurepath
+   ```
+
+   Windows 11 (PowerShell):
+
+   ```
+   py -3.14 -m pip install --user pipx
+   py -3.14 -m pipx ensurepath
+   ```
+
+   Open a new terminal afterwards so the updated PATH takes effect.
+
+2. Build the package. From the project root:
+
+   ```
+   pipx run build
+   ```
+
+   This writes `dist/termcoder-0.8.0-py3-none-any.whl`. The wheel is pure
+   Python, so one file built on either system installs on both.
+
+3. Install it, with the optional features you want in the brackets:
+
+   ```
+   pipx install --python 3.14 "./dist/termcoder-0.8.0-py3-none-any.whl[remote,semantic,tokenizers]"
+   ```
+
+   On Windows use `--python 3.14` the same way and a backslash path if you
+   prefer: `".\dist\termcoder-0.8.0-py3-none-any.whl[remote]"`. Leave the
+   brackets out for the core install. The extras are: `remote` (LAN remote
+   control), `semantic` (semantic code search), `tokenizers` (closer token
+   estimates).
+
+To upgrade an existing install, add `--force` to the same command. To remove
+it: `pipx uninstall termcoder`. Check what is installed with
+`termcoder --version`.
+
+If you would rather skip the build step, pipx can install straight from the
+project folder: `pipx install --python 3.14 ".[remote]"`.
+
+For development, install in editable mode into a virtual environment instead:
 
 ```
-pip install -e .
+pip install -e ".[dev,remote,semantic,tokenizers]"
 ```
 
-This installs the `termcoder` command. To include optional features, add the
-extras you want, for example `pip install -e ".[semantic]"` for semantic search
-or `pip install -e ".[dev]"` for the test tools.
+### A note on dependency safety
+
+termcoder depends on LiteLLM, which had malicious releases published to PyPI
+in 2026 (1.82.7, 1.82.8 and 1.107.0). termcoder's requirements exclude those
+versions. If you want an install that cannot drift to a release you have not
+vetted, install with the pinned versions in `constraints.txt`, which records
+the exact set the test suite was run against:
+
+```
+PIP_CONSTRAINT=constraints.txt pipx install --python 3.14 "./dist/termcoder-0.8.0-py3-none-any.whl[remote]"
+```
+
+(PowerShell: `$env:PIP_CONSTRAINT = "constraints.txt"` on the line before.)
 
 ## Run
 
@@ -210,13 +279,15 @@ python -m termcoder
 termcoder runs on Windows 11 the same way. In PowerShell:
 
 ```
-termcoder chat --workspace C:\path\to\project --model gpt
+termcoder chat --workspace C:\path\to\project --model openai
 ```
 
-termcoder detects that it is running under PowerShell and instructs the model
-to use PowerShell syntax for any commands it proposes. The command sandbox uses
-a container engine when one is available (Docker Desktop or Podman); otherwise
-commands run on the host with approval, exactly as on Linux. Set environment
+The command sandbox uses a container engine when one is available (Podman
+Desktop or Docker Desktop). Sandboxed commands run inside a Linux container
+even on Windows, so the model is told to write POSIX shell commands for them.
+Without an engine, or after `/sandbox off`, commands run on your machine with
+approval for each one, and the model is told to use the syntax of the shell
+termcoder was started from (PowerShell or cmd). Set environment
 variables for the session with `$env:OPENAI_API_KEY = "sk-..."`, or put them in
 a `.env` file in the workspace (see below) so they load automatically.
 
@@ -238,24 +309,71 @@ See `.env.example` for the format.
 ### In-chat commands
 
 ```
-/help            Show help.
-/new             Start a new chat session.
-/sessions        List chat sessions for this workspace.
-/resume <id>     Resume a previous session by id.
-/model [name]    Show or switch the active model.
-/compact [focus] Summarize older turns now to free context space.
-/usage           Show token and cost usage for this session.
-/map [refresh]   Show the repository map, or rebuild it from the files.
-/memory [reload] Show the project memory file, or reload it from disk.
-/skills          List the loaded skills.
-/index           Rebuild the semantic search index (when enabled).
-/undo            Revert the file changes from the most recent turn.
-/thinking        Toggle live display of the model's reasoning tokens.
-/remote          Show the remote control status and phone URL.
-/tools           List the available tools.
-/clear           Clear the screen.
-/exit, /quit     Leave termcoder.
+/help                               Show help.
+/new                                Start a new chat session.
+/sessions                           List chat sessions for this workspace.
+/resume <id>                        Resume a previous session by id.
+/model [name]                       Show or switch the active model.
+/compact [focus]                    Summarize older turns now to free context space.
+/usage                              Show token and cost usage for this session.
+/map [refresh]                      Show the repository map, or rebuild it from the files.
+/memory [reload|section]            Show the project memory file or one section, or reload it.
+/skills                             List the loaded skills.
+/index                              Rebuild the semantic search index (when enabled).
+/undo                               Revert the file changes from the most recent turn.
+/thinking                           Toggle live display of the model's reasoning tokens.
+/mcp [refresh]                      List MCP servers, or reload their tools and show what changed.
+/output [on|off|head N|tail N|all]  Toggle showing command output, or set how much to show.
+/sandbox [on|off]                   Show where commands run, or switch the sandbox off and on.
+/remote                             Show the remote control status and phone URL.
+/tools                              List the available tools.
+/clear                              Clear the screen.
+/exit, /quit                        Leave termcoder.
 ```
+
+### Seeing command output
+
+The model always receives the output of the commands it runs. By default you
+only see the outcome, for example `podman exit 0`. To see the output yourself,
+switch it on in any of these ways:
+
+- during a session with `/output` (toggles), `/output on` or `/output off`;
+- for one run with `termcoder --show-output`;
+- permanently with `show = true` under `[command_output]` in the config.
+
+stdout and stderr are printed in separate boxes under the command. Long output
+is cut in the middle so it does not flood the terminal: by default the first
+1500 and the last 1500 characters of each stream are shown, with a marker
+saying how much was left out. Change the limits with `/output head N` and
+`/output tail N` (0 drops that end, so `/output head 0` shows only the end of
+the output), or remove them with `/output all`. The same settings exist as
+`head_chars` and `tail_chars` in the config. When remote control is on, the
+phone shows the output whenever the terminal does.
+
+### Running commands without the sandbox
+
+Commands run in the sandbox container by default. Some tasks need the real
+machine: a GPU, a local database, tools that are not in the container image,
+the network. For those you can switch the sandbox off:
+
+- during a session with `/sandbox off`, and back with `/sandbox on`;
+- for one run with `termcoder --no-sandbox`;
+- permanently with `backend = "host"` under `[sandbox]` in the config.
+
+This is unsafe by nature, and termcoder says so: a boxed warning is shown
+when the mode is switched on and at every start in that mode. Without the
+sandbox a command runs with your user account's full access to your files,
+network and credentials, nothing confines it to the workspace, and `/undo`
+cannot revert it. Review every command, and any script it runs, before
+approving. To make that review unavoidable, each command asks for approval
+while the sandbox is off: "allow this tool for the session" is not offered for
+commands, and an allowance given earlier while sandboxed does not carry over.
+Switch back with `/sandbox on` as soon as you no longer need the host.
+
+`/sandbox` with no argument shows where commands currently run. The switch only
+works from the terminal; a remote client cannot change it. The same warning
+and per-command approval apply when no container engine is installed and
+termcoder falls back to the host on its own.
 
 ## Configuration
 
@@ -339,9 +457,10 @@ and the rest of termcoder is unaffected.
 ## MCP servers
 
 termcoder can connect to Model Context Protocol servers to gain extra tools.
-Servers run as local subprocesses and their tools appear to the agent behind
-the approval gate. For example, to add the official git and fetch servers
-(both published on PyPI and run with uvx, which comes with uv):
+It uses the MCP Python SDK 2.x and speaks the current protocol revision
+(2026-07-28) as well as the older handshake, so both new and older servers
+work. For example, to add the official git and fetch servers (both published
+on PyPI and run with uvx, which comes with uv):
 
 ```
 [[mcp_servers]]
@@ -355,12 +474,59 @@ command = "uvx"
 args = ["mcp-server-fetch"]
 ```
 
+A server can also be a remote endpoint reached over Streamable HTTP:
+
+```
+[[mcp_servers]]
+name = "docs"
+url = "https://example.com/mcp"
+auth_token_env = "DOCS_MCP_TOKEN"
+```
+
+A remote server receives the arguments of every tool call, so prefer local
+servers for anything private. The bearer token is read from the environment
+variable you name; it is never written to the config.
+
 Each server's tools are namespaced as `mcp_<server>_<tool>`. The command
 (`uvx` here, `npx` for Node-based servers) must be installed and on your PATH.
 If a server fails to start with a "not found in registry" message, the package
 name is wrong or unavailable, not termcoder; check the server's current name on
-PyPI or npm. Only configure servers from sources you trust: MCP tools are
-model-controlled and are an external supply-chain surface.
+PyPI or npm. What a local server prints to its error stream goes to
+`.termcoder/cache/logs/mcp-<name>.log` rather than into your terminal.
+
+Use `/mcp` to list the connected servers and `/mcp refresh` to reload their
+tools (and reconnect a server that dropped).
+
+### MCP safety
+
+MCP servers are the main way untrusted code and text can reach the agent, so
+termcoder is deliberately strict about them:
+
+- Starting a server needs your approval. A local server is a program that runs
+  on your machine, outside the command sandbox, and the config that names it
+  lives in the workspace, which might be a repository you just cloned. The
+  first time a server appears, and again whenever its command, arguments,
+  environment or address change, termcoder shows exactly what would run and
+  asks. Approvals are stored in `~/.termcoder/trusted_mcp_servers.json`, per
+  workspace, outside the workspace itself.
+- Every tool call needs approval, showing the server, the tool and the exact
+  arguments. To let specific tools run without asking, list them under
+  `auto_approve` for that server. `trust_read_only = true` does the same for
+  every tool the server marks as read-only; that mark is the server's own
+  claim, so enable it only for a server you trust.
+- `enabled_tools` and `disabled_tools` limit which of a server's tools the
+  agent can see at all. Fewer tools also means a smaller prompt.
+- Tool definitions are fixed when the session starts. If a server announces
+  that its tools changed, termcoder tells you and keeps using the definitions
+  you started with until you run `/mcp refresh`, which lists what was added,
+  removed or redefined. A redefined tool loses any "allow for the session"
+  approval.
+- Tool descriptions and a server's usage notes are passed to the model as
+  information from that server, with invisible characters removed and their
+  length capped. Tool results are labelled as external data.
+
+Only configure servers from sources you trust: these measures reduce the risk
+from a misbehaving server but cannot remove it.
 
 ## Remote control over the LAN
 
@@ -443,7 +609,7 @@ To run end-to-end test (example):
 
 ```
 export OPENAI_API_KEY=sk-proj-...
-termcoder chat -w /home/megakruk/workspace/python/termcoder-sandbox -m gpt
+termcoder chat -w /path/to/a/test/workspace -m openai
 ```
 
 ## Project layout
@@ -460,7 +626,8 @@ src/termcoder/
   repomap/         Tree-sitter tag extraction, PageRank, the budgeted map.
   memory/          Project markdown memory (TERMCODER.md / AGENTS.md).
   skills/          SKILL.md loader and the read_skill tool (progressive disclosure).
-  mcp/             MCP client and adapters that wrap server tools as tools.
+  mcp/             MCP client, adapters that wrap server tools as tools, and
+                   the record of server definitions you approved.
   web/             Web search tool over LiteLLM's unified search API.
   semantic/        Optional LanceDB semantic code search (chunker, index, tool).
   remote/          Optional LAN remote: event bus, events, server, phone page.
@@ -468,7 +635,9 @@ src/termcoder/
   config_env.py    Loads a workspace .env file into the environment.
   snapshots/       File snapshots and undo.
   llm/             Chat message helpers and the streaming think-tag filter.
-  providers/       LiteLLM client and setup (the only place LiteLLM is used).
+  providers/       LiteLLM client and setup (the only place LiteLLM is used),
+                   plus the Ollama capability lookup.
+  text.py          Head-and-tail trimming of long output.
   sessions/        Per-chat JSON Lines storage.
   agent/           The agent loop and the system prompt.
   ui/              Rich rendering, the approval prompt, the REPL, and the

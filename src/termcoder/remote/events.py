@@ -156,6 +156,7 @@ class ApprovalRequestedEvent(Event):
     detail_kind: str = "text"
     destructive: bool = False
     note: str | None = None
+    always_ask: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         data = super().to_payload()
@@ -166,6 +167,7 @@ class ApprovalRequestedEvent(Event):
         data["detail_kind"] = self.detail_kind
         data["destructive"] = self.destructive
         data["note"] = self.note
+        data["always_ask"] = self.always_ask
         return data
 
 

@@ -217,6 +217,7 @@ function approvalCard(ev) {
   [["approve", "approve", "yes"],
    ["allow for session", "approve_for_session", "always"],
    ["reject", "reject", "no"]].forEach(function (spec) {
+    if (ev.always_ask && spec[1] === "approve_for_session") return;
     var b = document.createElement("button");
     b.textContent = spec[0];
     b.className = spec[2];

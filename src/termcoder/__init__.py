@@ -5,4 +5,9 @@ that later phases (sandboxed execution, context compaction, repo mapping, web
 search, MCP, sub-agents) can be added without reworking the core agent loop.
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("termcoder")
+except PackageNotFoundError:  # running from a source tree that is not installed
+    __version__ = "0.0.0"

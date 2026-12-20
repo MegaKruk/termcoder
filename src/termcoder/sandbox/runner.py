@@ -98,6 +98,18 @@ def _popen_invocation(command: str) -> tuple[object, bool]:
     return command, True
 
 
+def _partial_output(captured: str | bytes | None) -> str:
+    """Decode the output a timed-out subprocess had produced so far.
+
+    ``subprocess.TimeoutExpired`` carries the partial output as bytes even in
+    text mode on some platforms, so both shapes are accepted.
+    """
+    if captured is None:
+        return ""
+    if isinstance(captured, bytes):
+        return captured.decode("utf-8", errors="replace")
+    return captured
+
 
 @dataclass
 class CommandResult:
@@ -134,6 +146,14 @@ class CommandRunner(Protocol):
         """A short sentence shown to the user before a command is approved."""
         ...
 
+    def environment_for_model(self) -> str | None:
+        """Describe where commands run, for the system prompt.
+
+        Returns None when commands run in the host's own shell, in which case
+        the prompt describes that shell instead.
+        """
+        ...
+
     def run(self, command: str, timeout: int) -> CommandResult:
         """Run a command and return its result."""
         ...
@@ -142,8 +162,10 @@ class CommandRunner(Protocol):
 class HostCommandRunner:
     """Run commands directly on the host, with the workspace as the directory.
 
-    This has no isolation, so the run_command tool always requires approval and
-    warns the user. It is the fallback when no container engine is available.
+    This has no isolation, so the run_command tool asks for approval before
+    every single command and warns the user. It is used when the user bypasses
+    the sandbox on purpose, and as the fallback when no container engine is
+    available.
     """
 
     backend = "host"
@@ -153,7 +175,14 @@ class HostCommandRunner:
         self._root = Path(workspace_root)
 
     def describe(self) -> str:
-        return "This command runs directly on your host with no sandbox."
+        return (
+            "NO SANDBOX: this command runs directly on your machine with your "
+            "user account's full access. Read it, and any script it runs, "
+            "before approving."
+        )
+
+    def environment_for_model(self) -> str | None:
+        return None
 
     def run(self, command: str, timeout: int) -> CommandResult:
         """Run the command, killing the whole process tree on timeout.
@@ -178,11 +207,11 @@ class HostCommandRunner:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            self._kill_tree(process)
+            stdout, stderr = self._kill_tree(process)
             return CommandResult(
                 returncode=124,
-                stdout="",
-                stderr="",
+                stdout=stdout,
+                stderr=stderr,
                 backend=self.backend,
                 timed_out=True,
             )
@@ -194,7 +223,8 @@ class HostCommandRunner:
         )
 
     @staticmethod
-    def _kill_tree(process: subprocess.Popen) -> None:
+    def _kill_tree(process: subprocess.Popen) -> tuple[str, str]:
+        """Stop the process tree and return whatever output it had produced."""
         if os.name == "posix":
             try:
                 os.killpg(os.getpgid(process.pid), signal.SIGKILL)
@@ -203,9 +233,10 @@ class HostCommandRunner:
         else:
             _kill_tree_windows(process)
         try:
-            process.communicate(timeout=_HOST_TIMEOUT_SLACK_SECONDS)
+            stdout, stderr = process.communicate(timeout=_HOST_TIMEOUT_SLACK_SECONDS)
         except (subprocess.TimeoutExpired, ValueError):
-            pass
+            return "", ""
+        return stdout or "", stderr or ""
 
 
 class ContainerCommandRunner:
@@ -236,6 +267,21 @@ class ContainerCommandRunner:
             f"read-write{rootfs})."
         )
 
+    def environment_for_model(self) -> str | None:
+        network = (
+            "network access is enabled"
+            if self._settings.network
+            else "there is no network access"
+        )
+        return (
+            f"a sandbox: an ephemeral Linux container (image "
+            f"{self._settings.image}) that runs each command with 'sh -c', with "
+            f"the workspace mounted at /workspace as the working directory; "
+            f"{network}. Use POSIX shell syntax whatever the host operating "
+            "system is. Nothing outside the workspace persists between "
+            "commands, so packages installed by one command are gone in the next."
+        )
+
     def run(self, command: str, timeout: int) -> CommandResult:
         name = f"termcoder-{secrets.token_hex(4)}"
         argv = self._build_argv(command, name)
@@ -254,12 +300,12 @@ class ContainerCommandRunner:
                 backend=self._engine,
                 error=f"'{self._engine}' was not found on PATH.",
             )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             self._force_remove(name)
             return CommandResult(
                 returncode=124,
-                stdout="",
-                stderr="",
+                stdout=_partial_output(exc.stdout),
+                stderr=_partial_output(exc.stderr),
                 backend=self._engine,
                 timed_out=True,
             )
@@ -309,6 +355,20 @@ class ContainerCommandRunner:
                 )
             except (FileNotFoundError, subprocess.TimeoutExpired):
                 pass
+
+
+HOST_EXECUTION_NOTICE = (
+    "Commands the agent runs now execute directly on this machine, not in the "
+    "sandbox container.",
+    "They run with your user account's full access: every file you can reach, "
+    "your network, your credentials. Nothing confines them to the workspace, "
+    "and /undo cannot revert what a command does.",
+    "Review every command, and every script it runs, before you approve it. "
+    "Each command asks for approval; 'allow for the session' is disabled for "
+    "commands in this mode.",
+    "Switch back with /sandbox on as soon as you no longer need to run on the "
+    "host.",
+)
 
 
 def build_command_runner(
