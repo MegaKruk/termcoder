@@ -5,7 +5,7 @@
 # default active model is local Ollama, so the tool works with no cloud key.
 
 # Which model to use by default. Must match a key under [models] or one of the
-# built-in models: "ollama", "openai", "anthropic".
+# built-in models: "ollama", "openai", "anthropic", "gemini".
 active_model = "ollama"
 
 # Stream the model output token by token. Set to false for a single response.
@@ -31,12 +31,23 @@ show_usage = true
 # Useful with slow local reasoning models, where seeing the reasoning stream
 # confirms the model is working rather than stuck. The setting is shared with
 # any connected remote clients.
+#
+# Only reasoning models have anything to show. Among local models, qwen3,
+# gpt-oss and deepseek-r1 reason; devstral, qwen3-coder and llama3.1 do not
+# ("ollama show <model>" lists a "thinking" capability for those that do).
+# Cloud models return reasoning only when a model sets reasoning_effort.
+# termcoder tells you when the active model has no reasoning to show.
 show_thinking = false
 
 # Sandbox for the run_command tool. With backend "auto", termcoder runs commands
 # in a rootless Podman container when available, falls back to Docker, and only
 # then to running on the host. Use "podman" or "docker" to require a specific
-# engine, or "host" to always run on the host with no isolation.
+# engine, or "host" to always run on the host with no isolation. Running on
+# the host is unsafe: commands get your account's full access to the machine,
+# so termcoder shows a warning and asks for approval before every command,
+# with no "allow for the session" shortcut. To bypass the sandbox only for a
+# while, leave this on "auto" and use /sandbox off (and /sandbox on to switch
+# back) during a session, or start once with --no-sandbox.
 #
 # The container image must be available locally, or network must be enabled for
 # the engine to pull it on first use. Network inside the command is off by
@@ -53,6 +64,19 @@ memory = "1g"
 cpus = 2.0
 pids_limit = 256
 read_only = false
+
+# Command output display. The model always receives the output of the commands
+# it runs; by default you only see the exit code. Set show = true to also print
+# the output (stdout and stderr) under each command. head_chars and tail_chars
+# limit how much of each stream is printed: the first and the last that many
+# characters, with the middle left out. Set one to 0 to show only the other
+# end, or both to 0 for no limit. During a session, /output toggles this and
+# /output head N, /output tail N and /output all change the limits. You can
+# also start with --show-output.
+[command_output]
+show = false
+head_chars = 1500
+tail_chars = 1500
 
 # Conversation compaction. When the estimated context size passes
 # compact_threshold of the model's context window, older turns are summarized
@@ -138,21 +162,40 @@ port = 8642
 token = ""
 
 # MCP servers. Each entry connects termcoder to a Model Context Protocol server
-# running as a local subprocess (stdio transport), whose tools become available
-# to the agent behind the approval gate. Only add servers you trust: their
-# tools are model-controlled. This is an array of tables, so repeat the
-# [[mcp_servers]] header for each server.
+# whose tools become available to the agent behind the approval gate. This is
+# an array of tables, so repeat the [[mcp_servers]] header for each server.
+#
+# A server is either a local program (command + args, stdio transport) or a
+# remote endpoint (url, Streamable HTTP). Local servers keep your data on this
+# machine; a remote server receives the arguments of every tool call.
+#
+# Only add servers you trust. A local server is a program that runs on your
+# machine outside the command sandbox, so termcoder shows you the exact command
+# and asks before starting a server for the first time, and again whenever its
+# definition changes. Every tool call also needs your approval unless you opt
+# a tool out below.
 #
 # [[mcp_servers]]
 # name = "git"
 # command = "uvx"
 # args = ["mcp-server-git", "--repository", "."]
 # enabled = true
+# # Optional settings, shown with their defaults:
+# # env = { SOME_VAR = "value" }   # extra environment for the server
+# # cwd = "."                      # working directory for the server
+# # startup_timeout = 30           # seconds to wait for the server to start
+# # call_timeout = 120             # seconds to wait for one tool call
+# # enabled_tools = []             # if set, only these tools are offered
+# # disabled_tools = []            # tools to hide from the agent
+# # auto_approve = []              # tools that run without asking, by name
+# # trust_read_only = false        # run tools the server marks read-only
+# #                                # without asking. The mark is the server's
+# #                                # own claim: enable only for a trusted one.
 #
 # [[mcp_servers]]
-# name = "fetch"
-# command = "uvx"
-# args = ["mcp-server-fetch"]
+# name = "docs"
+# url = "https://example.com/mcp"
+# auth_token_env = "DOCS_MCP_TOKEN"   # environment variable with a bearer token
 
 # Define or override models below. Each model is a LiteLLM model string plus
 # optional connection settings. API keys are never written here; instead name
@@ -163,25 +206,44 @@ token = ""
 # on a model to turn that off (for example for very slow-paced sessions, where
 # the 5-minute cache expires between turns and writes cost extra).
 
+# Sampling: temperature defaults to 0.2 where the model accepts one. Current
+# cloud families (Claude 4.7+, GPT-5+ and o-series, Gemini 3+) accept only
+# their default, so termcoder leaves it out for them automatically.
+#
+# context_window is the token budget termcoder manages. For Ollama models it
+# is also sent to Ollama as num_ctx: without it Ollama picks a context size
+# from your free memory (as little as 4096 tokens) and silently drops the
+# rest of the conversation. Larger values need more memory.
+
 [models.ollama]
-model = "ollama_chat/llama3.1"
+model = "ollama_chat/qwen3-coder:30b"
 api_base = "http://localhost:11434"
-context_window = 8192
+context_window = 32768
 
 [models.openai]
-model = "gpt-4o"
+model = "gpt-6.2-sol"
 api_key_env = "OPENAI_API_KEY"
-context_window = 128000
+context_window = 200000
 reasoning_effort = "medium"
 
 [models.anthropic]
-model = "claude-3-5-sonnet-20241022"
+model = "claude-sonnet-5-5"
 api_key_env = "ANTHROPIC_API_KEY"
 context_window = 200000
 reasoning_effort = "medium"
 
-# Example of adding another local model:
+[models.gemini]
+model = "gemini/gemini-4-carbon"
+api_key_env = "GEMINI_API_KEY"
+context_window = 200000
+
+# Examples of other local models. Smaller ones for machines with less memory:
 # [models.qwen]
-# model = "ollama_chat/qwen2.5-coder"
+# model = "ollama_chat/qwen3:8b"        # a reasoning model: /thinking shows it
+# api_base = "http://localhost:11434"
+# context_window = 16384
+#
+# [models.devstral]
+# model = "ollama_chat/devstral-small-2"
 # api_base = "http://localhost:11434"
 # context_window = 32768

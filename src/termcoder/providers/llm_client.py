@@ -28,7 +28,7 @@ from typing import Any
 from ..config import ModelConfig
 from ..context.tokens import TokenCounter
 from ..errors import MalformedModelOutputError, ProviderError
-from ..llm.thinking import ThinkingFilter, strip_thinking
+from ..llm.thinking import ThinkingFilter, has_thinking_markup, split_thinking
 from .usage import UsageTracker
 
 _CACHE_CONTROL = {"type": "ephemeral"}
@@ -50,36 +50,64 @@ def _chunk_text(chunk: Any) -> str | None:
     return getattr(delta, "content", None)
 
 
+# The attribute names under which providers deliver reasoning text, in order
+# of preference. LiteLLM normalizes most providers to ``reasoning_content``;
+# OpenAI-compatible local servers (Ollama's /v1 endpoint, vLLM) and OpenRouter
+# use ``reasoning``, and some pass Ollama's native ``thinking`` through.
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking")
+
+
+def _reasoning_text(holder: Any) -> str | None:
+    """Return the reasoning text carried by a delta or a message, if any.
+
+    Looks at the known field names on the object itself and then in LiteLLM's
+    ``provider_specific_fields``, where fields it does not normalize end up.
+    Only the first field found is used, since providers that send two of them
+    send the same text in both.
+    """
+    for source in (holder, getattr(holder, "provider_specific_fields", None)):
+        if source is None:
+            continue
+        for name in _REASONING_FIELDS:
+            if isinstance(source, dict):
+                value = source.get(name)
+            else:
+                value = getattr(source, name, None)
+            if isinstance(value, str) and value:
+                return value
+    return None
+
+
 def _chunk_thinking(chunk: Any) -> str | None:
     """Return a chunk's reasoning fragment when the provider sends one.
 
-    Providers that expose reasoning as a first-class field surface it here as
-    ``reasoning_content`` on the delta. Models that inline ``<think>`` tags in
-    the normal content instead are handled separately by a ThinkingFilter.
+    Models that inline reasoning tags in the normal content instead are
+    handled separately by a ThinkingFilter.
     """
     try:
         delta = chunk.choices[0].delta
     except (AttributeError, IndexError):
         return None
-    return getattr(delta, "reasoning_content", None)
+    return _reasoning_text(delta)
 
 
-def _strip_message_thinking(message: Any) -> None:
-    """Remove inline think tags from an assembled message before storage.
+def _strip_message_thinking(message: Any) -> str:
+    """Remove inline reasoning tags from an assembled message before storage.
 
-    Only the visible answer is persisted and replayed to the model on later
-    turns; stored reasoning would just inflate the context. Providers that use
-    a dedicated reasoning field already keep it out of ``content``, so this
-    only has work to do for models that inline ``<think>`` tags.
+    Returns the reasoning that was removed. Providers that use a dedicated
+    reasoning field already keep it out of ``content``, so this only has work
+    to do for models that inline their reasoning.
     """
     content = getattr(message, "content", None)
-    if not isinstance(content, str) or "<think>" not in content:
-        return
+    if not isinstance(content, str) or not has_thinking_markup(content):
+        return ""
+    visible, thinking = split_thinking(content)
     try:
-        message.content = strip_thinking(content)
+        message.content = visible
     except Exception:
         # A read-only message shape; leave the content as delivered.
-        pass
+        return ""
+    return thinking
 
 
 def _is_malformed_output(exc: Exception) -> bool:
@@ -117,6 +145,11 @@ class LLMClient:
     def model_name(self) -> str:
         return self._config.model
 
+    @property
+    def replayed_reasoning_fields(self) -> tuple[str, ...]:
+        """Reasoning fields this model needs sent back within a turn."""
+        return self._config.replayed_reasoning_fields()
+
     def complete(
         self,
         messages: list[dict],
@@ -140,7 +173,7 @@ class LLMClient:
                     prepared, kwargs, on_text, on_thinking
                 )
             else:
-                result = self._complete_blocking(prepared, kwargs)
+                result = self._complete_blocking(prepared, kwargs, on_thinking)
         except ProviderError:
             raise
         except Exception as exc:  # surface any provider failure uniformly
@@ -252,13 +285,24 @@ class LLMClient:
             on_thinking(thinking)
 
     def _complete_blocking(
-        self, messages: list[dict], kwargs: dict
+        self,
+        messages: list[dict],
+        kwargs: dict,
+        on_thinking: Callable[[str], None] | None = None,
     ) -> CompletionResult:
+        """Run one non-streaming call, still reporting the model's reasoning.
+
+        Without streaming there are no reasoning fragments to forward as they
+        arrive, so the complete reasoning is delivered once at the end.
+        """
         import litellm
 
         response = litellm.completion(messages=messages, stream=False, **kwargs)
         message = response.choices[0].message
-        _strip_message_thinking(message)
+        inline = _strip_message_thinking(message)
+        reasoning = _reasoning_text(message) or inline
+        if reasoning and on_thinking is not None:
+            on_thinking(reasoning)
         return CompletionResult(message, response)
 
     def _record_usage(self, messages: list[dict], result: CompletionResult) -> None:
