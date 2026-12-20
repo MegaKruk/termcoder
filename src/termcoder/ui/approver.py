@@ -22,6 +22,7 @@ from .interruptible import CancelToken, PromptInterrupted, prompt_interruptible
 from .renderer import Renderer
 
 _PROMPT = "Approve? [y] once  [a] allow this tool for the session  [n] reject: "
+_PROMPT_ALWAYS_ASK = "Approve? [y] run this once  [n] reject: "
 
 
 class ConsoleApprover:
@@ -39,7 +40,7 @@ class ConsoleApprover:
         self._approved_tools: set[str] = set()
 
     def request(self, request: ApprovalRequest) -> ApprovalOutcome:
-        if request.tool_name in self._approved_tools:
+        if request.tool_name in self._approved_tools and not request.always_ask:
             return ApprovalOutcome(Decision.APPROVE_FOR_SESSION)
 
         self._renderer.render_approval(request)
@@ -47,10 +48,14 @@ class ConsoleApprover:
             return self._decide_local(request)
         return self._decide_arbitrated(request, self._bus)
 
+    def forget(self, tool_names) -> None:
+        """Drop session-wide approvals, for tools whose definition changed."""
+        self._approved_tools.difference_update(tool_names)
+
     # Local-only flow (no remote clients possible)
 
     def _decide_local(self, request: ApprovalRequest) -> ApprovalOutcome:
-        choice = self._ask_choice()
+        choice = self._ask_choice(always_ask=request.always_ask)
         if choice == "y":
             return ApprovalOutcome(Decision.APPROVE)
         if choice == "a":
@@ -74,12 +79,13 @@ class ConsoleApprover:
                 detail_kind=request.detail_kind,
                 destructive=request.destructive,
                 note=request.note,
+                always_ask=request.always_ask,
             )
         )
         cancel = CancelToken()
         bus.watch_approval(request_id, cancel.trip)
 
-        choice = self._ask_choice(cancel)
+        choice = self._ask_choice(cancel, always_ask=request.always_ask)
         if choice is not None:
             bus.resolve_approval(
                 request_id, self._outcome_for(choice), resolved_by="terminal"
@@ -90,7 +96,12 @@ class ConsoleApprover:
             feedback = self._ask_feedback()
             outcome = ApprovalOutcome(Decision.REJECT, feedback=feedback or None)
         if outcome.decision is Decision.APPROVE_FOR_SESSION:
-            self._approved_tools.add(request.tool_name)
+            if request.always_ask:
+                # A remote client asked for a session-wide approval that this
+                # action does not allow; honor it for this one call only.
+                outcome = ApprovalOutcome(Decision.APPROVE)
+            else:
+                self._approved_tools.add(request.tool_name)
 
         bus.publish(
             ApprovalResolvedEvent(
@@ -112,12 +123,19 @@ class ConsoleApprover:
             return ApprovalOutcome(Decision.APPROVE_FOR_SESSION)
         return ApprovalOutcome(Decision.REJECT)
 
-    def _ask_choice(self, cancel: CancelToken | None = None) -> str | None:
-        """Prompt for y, a or n; None means a remote client answered first."""
+    def _ask_choice(
+        self, cancel: CancelToken | None = None, always_ask: bool = False
+    ) -> str | None:
+        """Prompt for y, a or n; None means a remote client answered first.
+
+        When ``always_ask`` is set the session-wide choice is not offered, and
+        typing it anyway is explained instead of accepted.
+        """
+        message = _PROMPT_ALWAYS_ASK if always_ask else _PROMPT
         while True:
             try:
                 answer = prompt_interruptible(
-                    self._prompt, _PROMPT, cancel
+                    self._prompt, message, cancel
                 ).strip().lower()
             except PromptInterrupted:
                 return None
@@ -127,6 +145,12 @@ class ConsoleApprover:
             if answer in {"y", "yes"}:
                 return "y"
             if answer in {"a", "all", "always"}:
+                if always_ask:
+                    self._renderer.warning(
+                        "This action cannot be allowed for the whole session; "
+                        "it has to be approved each time. Answer y or n."
+                    )
+                    continue
                 return "a"
             if answer in {"n", "no", ""}:
                 return "n"

@@ -14,9 +14,13 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from ..sandbox.runner import CommandResult, CommandRunner, HostCommandRunner
+from ..text import trim_output
 from .base import MutatingTool, ToolContext, ToolPreview, ToolResult
 
-MAX_OUTPUT_CHARS = 20_000
+# How much of each output stream the model receives. Long output keeps its
+# start and its end, since errors are usually reported in the last lines.
+MAX_OUTPUT_HEAD_CHARS = 8_000
+MAX_OUTPUT_TAIL_CHARS = 12_000
 
 
 class RunCommandArgs(BaseModel):
@@ -33,10 +37,8 @@ class RunCommandArgs(BaseModel):
     )
 
 
-def _truncate(text: str) -> str:
-    if len(text) <= MAX_OUTPUT_CHARS:
-        return text
-    return text[:MAX_OUTPUT_CHARS] + "\n(output truncated)"
+def _for_model(text: str) -> str:
+    return trim_output(text, MAX_OUTPUT_HEAD_CHARS, MAX_OUTPUT_TAIL_CHARS)
 
 
 def _format_result(result: CommandResult) -> str:
@@ -46,12 +48,12 @@ def _format_result(result: CommandResult) -> str:
     if result.oom_killed:
         parts.append("The command was killed, most likely for exceeding the memory limit.")
     if result.stdout.strip():
-        parts.append("Standard output:\n" + result.stdout.rstrip())
+        parts.append("Standard output:\n" + _for_model(result.stdout))
     if result.stderr.strip():
-        parts.append("Standard error:\n" + result.stderr.rstrip())
-    if not result.stdout.strip() and not result.stderr.strip() and not result.timed_out:
+        parts.append("Standard error:\n" + _for_model(result.stderr))
+    if not result.stdout.strip() and not result.stderr.strip():
         parts.append("(no output)")
-    return _truncate("\n\n".join(parts))
+    return "\n\n".join(parts)
 
 
 class RunCommandTool(MutatingTool):
@@ -70,13 +72,25 @@ class RunCommandTool(MutatingTool):
     def __init__(self, runner: CommandRunner | None = None, workspace_root: Path | None = None):
         self._runner = runner or HostCommandRunner(workspace_root or Path.cwd())
 
+    @property
+    def runner(self) -> CommandRunner:
+        return self._runner
+
+    def set_runner(self, runner: CommandRunner) -> None:
+        """Switch where commands run, for example between sandbox and host."""
+        self._runner = runner
+
     def _preview(self, args: RunCommandArgs, context: ToolContext) -> ToolPreview:
-        location = "in a sandbox" if self._runner.is_sandboxed else "on the host"
+        sandboxed = self._runner.is_sandboxed
+        location = "in a sandbox" if sandboxed else "ON THE HOST, no sandbox"
         return ToolPreview(
             summary=f"Run a shell command ({location})",
             detail=args.command,
             detail_kind="command",
             destructive=True,
+            # Without a sandbox, a session-wide approval would let the model
+            # run anything on the machine unseen, so every command must ask.
+            always_ask=not sandboxed,
             note=self._runner.describe(),
         )
 
@@ -91,4 +105,14 @@ class RunCommandTool(MutatingTool):
                 display="error",
             )
         display = "timeout" if result.timed_out else f"{result.backend} exit {result.returncode}"
-        return ToolResult(content=_format_result(result), ok=result.ok, display=display)
+        streams = tuple(
+            (label, text)
+            for label, text in (("stdout", result.stdout), ("stderr", result.stderr))
+            if text.strip()
+        )
+        return ToolResult(
+            content=_format_result(result),
+            ok=result.ok,
+            display=display,
+            streams=streams,
+        )
