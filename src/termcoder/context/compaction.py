@@ -87,6 +87,8 @@ class ContextManager:
         self._summarizer = summarizer
         self._tokens = token_counter or TokenCounter()
         self._system_prompt_tokens = system_prompt_tokens
+        self._compaction_error: str | None = None
+        self._error_reported = False
 
     def summary_text(self, session: Session) -> str | None:
         """Return the stored summary for the session, if any."""
@@ -116,9 +118,22 @@ class ContextManager:
         if self.estimate_tokens(session) <= budget:
             return None
         try:
-            return self._compact(session, instructions=None)
-        except ProviderError:
+            result = self._compact(session, instructions=None)
+        except ProviderError as exc:
+            # The turn goes on without compaction, but the failure is kept so
+            # the user can be told once instead of it passing unnoticed.
+            if not self._error_reported:
+                self._compaction_error = str(exc)
             return None
+        self._error_reported = False
+        return result
+
+    def take_compaction_error(self) -> str | None:
+        """Return a failed automatic compaction's error, once per failure streak."""
+        problem, self._compaction_error = self._compaction_error, None
+        if problem:
+            self._error_reported = True
+        return problem
 
     def force_compact(
         self, session: Session, instructions: str | None = None

@@ -52,12 +52,16 @@ class ToolResult:
     """The result of running a tool.
 
     ``content`` is the text returned to the model. ``display`` is an optional
-    short, human-friendly summary for the terminal.
+    short, human-friendly summary for the terminal. ``streams`` optionally
+    carries raw terminal output as (label, text) pairs, for example
+    ("stdout", "...") and ("stderr", "..."), which the terminal can show to the
+    user when command output display is switched on.
     """
 
     content: str
     ok: bool = True
     display: str | None = None
+    streams: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def rejected(cls, note: str) -> "ToolResult":
@@ -77,6 +81,8 @@ class ToolPreview:
     text) through to the apply step so work is not repeated. Set
     ``skip_approval`` when there is nothing to approve, for example a no-op edit
     or an argument error that should be reported without prompting the user.
+    Set ``always_ask`` when the action is risky enough that a session-wide
+    approval must not cover it.
     """
 
     summary: str
@@ -84,6 +90,7 @@ class ToolPreview:
     detail_kind: str = "text"
     destructive: bool = False
     skip_approval: bool = False
+    always_ask: bool = False
     note: str | None = None
     payload: dict = field(default_factory=dict)
 
@@ -160,6 +167,7 @@ class MutatingTool(Tool):
             detail_kind=preview.detail_kind,
             destructive=preview.destructive,
             note=preview.note,
+            always_ask=preview.always_ask,
         )
         outcome = context.approver.request(request)
         if not outcome.approved:
@@ -188,6 +196,10 @@ class ToolRegistry:
         if tool.name in self._tools:
             raise ToolError(f"A tool named '{tool.name}' is already registered.")
         self._tools[tool.name] = tool
+
+    def unregister(self, name: str) -> None:
+        """Remove a tool; removing one that is not registered is a no-op."""
+        self._tools.pop(name, None)
 
     def get(self, name: str) -> Tool:
         """Return the tool with the given name."""

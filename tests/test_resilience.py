@@ -125,3 +125,98 @@ def test_turn_fails_after_retries_exhausted(tmp_path):
     assert len(ui.warnings) == 2
     # Only the user message was stored; no half-finished assistant message.
     assert [message["role"] for message in session.messages] == ["user"]
+
+
+def test_close_open_tool_calls_fills_missing_results():
+    from termcoder.llm.messages import close_open_tool_calls
+
+    def call(call_id):
+        return {"id": call_id, "type": "function", "function": {"name": "t", "arguments": "{}"}}
+
+    complete = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [call("a")]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "assistant", "content": "done"},
+    ]
+    assert close_open_tool_calls(complete) is complete
+
+    interrupted = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "user", "content": "next"},
+    ]
+    repaired = close_open_tool_calls(interrupted)
+    assert [m["role"] for m in repaired] == ["user", "assistant", "tool", "tool", "user"]
+    assert repaired[3]["tool_call_id"] == "b"
+    assert "did not finish" in repaired[3]["content"]
+    assert len(interrupted) == 4  # the input is not modified
+
+
+def test_unexpected_tool_exception_becomes_a_tool_result(tmp_path):
+    from types import SimpleNamespace
+
+    from termcoder.agent.loop import Agent
+
+    (tmp_path / "binary.bin").write_bytes(b"\xff\xfe\x00bad")
+    agent = Agent.__new__(Agent)
+    registry = build_default_registry(
+        AppConfig(
+            workspace=tmp_path,
+            config_dir=tmp_path / ".termcoder",
+            active_model="ollama",
+            models=default_models(),
+        )
+    )
+    agent._tools = registry
+    agent._context = ToolContext(workspace=WorkspaceGuard(tmp_path), approver=AutoApprover())
+    result = agent._run_tool(
+        "edit_file", '{"path": "binary.bin", "old_string": "a", "new_string": "b"}'
+    )
+    assert result.ok is False
+    assert "UnicodeDecodeError" in result.content
+
+
+def test_oversized_tool_results_are_shortened():
+    from termcoder.agent.loop import Agent
+
+    agent = Agent.__new__(Agent)
+    agent._max_tool_result_chars = 1000
+    text = "HEAD" + "x" * 5000 + "TAIL"
+    fitted = agent._fit_result(text)
+    assert fitted.startswith("HEAD") and "TAIL" in fitted
+    assert "shortened to fit the context window" in fitted
+    assert len(fitted) < 1400
+    assert agent._fit_result("short") == "short"
+    agent._max_tool_result_chars = None
+    assert agent._fit_result(text) == text
+
+
+def test_failed_automatic_compaction_is_reported_once():
+    from termcoder.context.compaction import ContextManager
+    from termcoder.errors import ProviderError
+    from termcoder.sessions.store import Session
+
+    class _FailingSummarizer:
+        def complete(self, *args, **kwargs):
+            raise ProviderError("the summary model is unreachable.")
+
+    manager = ContextManager(
+        auto_compact=True,
+        compact_threshold=0.5,
+        keep_recent_turns=1,
+        context_window=100,
+        summarizer=_FailingSummarizer(),
+    )
+    session = Session.__new__(Session)
+    assert manager.take_compaction_error() is None
+    manager._compact = lambda session, instructions=None: (_ for _ in ()).throw(
+        ProviderError("the summary model is unreachable.")
+    )
+    manager.estimate_tokens = lambda session: 1000
+    assert manager.maybe_compact(session) is None
+    assert "unreachable" in manager.take_compaction_error()
+    # The same failure on the next step is not reported again.
+    assert manager.maybe_compact(session) is None
+    assert manager.take_compaction_error() is None
