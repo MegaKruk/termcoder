@@ -1,6 +1,6 @@
 """Token counting and conversation compaction."""
 
-from .compaction import CompactionResult, ContextManager
+from .compaction import ClearingResult, CompactionResult, ContextManager
 from .tokens import TokenCounter
 
-__all__ = ["ContextManager", "CompactionResult", "TokenCounter"]
+__all__ = ["ClearingResult", "ContextManager", "CompactionResult", "TokenCounter"]

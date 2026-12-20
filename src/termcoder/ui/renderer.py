@@ -23,7 +23,7 @@ from rich.text import Text
 
 from ..approval.types import ApprovalRequest
 from ..config import CommandOutputSettings
-from ..context.compaction import CompactionResult
+from ..context.compaction import ClearingResult, CompactionResult
 from ..providers.usage import UsageStats
 from ..snapshots.store import UndoResult
 from ..text import trim_output
@@ -157,6 +157,14 @@ def compacted_line(result: CompactionResult) -> str:
     """Build the one-line note shown when the conversation is compacted."""
     return (
         f"[context] compacted {result.summarized_turns} earlier turn(s), "
+        f"about {result.before_tokens} -> {result.after_tokens} tokens."
+    )
+
+
+def cleared_line(result: ClearingResult) -> str:
+    """Build the one-line note shown when old tool results are cleared."""
+    return (
+        f"[context] cleared {result.cleared_results} old tool result(s), "
         f"about {result.before_tokens} -> {result.after_tokens} tokens."
     )
 
@@ -396,6 +404,20 @@ class Renderer:
             padding=(0, 1),
         )
         self._console.print(Padding(panel, (0, 0, 0, 2)))
+
+    def context_cleared(self, result: ClearingResult) -> None:
+        """Note that old tool results were cleared to save context space."""
+        self.tool_progress(cleared_line(result))
+
+    def queued(self, text: str) -> None:
+        """Confirm that a message typed during a turn will be sent after it.
+
+        This can arrive while the model's reply is streaming, so the line in
+        progress is ended first.
+        """
+        if self._streamed or self._thinking_streamed:
+            self._console.print()
+        self.tool_progress(f"queued for after this turn: {text}")
 
     def compacted(self, result: CompactionResult) -> None:
         """Note that the conversation was compacted to save context space."""

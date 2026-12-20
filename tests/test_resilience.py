@@ -181,16 +181,24 @@ def test_unexpected_tool_exception_becomes_a_tool_result(tmp_path):
 def test_oversized_tool_results_are_shortened():
     from termcoder.agent.loop import Agent
 
+    from termcoder.tools.base import ToolRegistry, ToolResult
+
     agent = Agent.__new__(Agent)
     agent._max_tool_result_chars = 1000
+    agent._outputs = None
+    agent._tools = ToolRegistry()
+
+    def fit(content: str) -> str:
+        return agent._fit_result("read_file", "{}", ToolResult(content=content))
+
     text = "HEAD" + "x" * 5000 + "TAIL"
-    fitted = agent._fit_result(text)
+    fitted = fit(text)
     assert fitted.startswith("HEAD") and "TAIL" in fitted
     assert "shortened to fit the context window" in fitted
     assert len(fitted) < 1400
-    assert agent._fit_result("short") == "short"
+    assert fit("short") == "short"
     agent._max_tool_result_chars = None
-    assert agent._fit_result(text) == text
+    assert fit(text) == text
 
 
 def test_failed_automatic_compaction_is_reported_once():

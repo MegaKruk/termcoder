@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 
 from prompt_toolkit import PromptSession
+
+from ..cancel import CancelToken
 
 # How long a cancel attempt keeps looking for a running prompt application.
 _CANCEL_RETRIES = 50
@@ -32,66 +33,22 @@ class PromptInterrupted(Exception):
     """Raised by an interruptible prompt when it was cancelled externally."""
 
 
-class CancelToken:
-    """A one-shot, thread-safe signal with listeners.
-
-    ``trip`` may be called from any thread. Listeners added after the token has
-    tripped are invoked immediately. Each listener is invoked at most once.
-    """
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._tripped = False
-        self._listeners: list[Callable[[], None]] = []
-
-    @property
-    def tripped(self) -> bool:
-        with self._lock:
-            return self._tripped
-
-    def trip(self) -> None:
-        """Fire the token, notifying all current listeners once."""
-        with self._lock:
-            if self._tripped:
-                return
-            self._tripped = True
-            listeners = list(self._listeners)
-            self._listeners.clear()
-        for listener in listeners:
-            listener()
-
-    def add_listener(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """Register a listener; returns a function that removes it again.
-
-        If the token already tripped, the listener runs immediately on the
-        calling thread and the returned remover is a no-op.
-        """
-        with self._lock:
-            if not self._tripped:
-                self._listeners.append(listener)
-
-                def remove() -> None:
-                    with self._lock:
-                        if listener in self._listeners:
-                            self._listeners.remove(listener)
-
-                return remove
-        listener()
-        return lambda: None
-
-
 def prompt_interruptible(
-    session: PromptSession, message: str, cancel: CancelToken | None = None
+    session: PromptSession,
+    message: str,
+    cancel: CancelToken | None = None,
+    default: str = "",
 ) -> str:
     """Prompt for one line of input, unless ``cancel`` trips first.
 
     Behaves exactly like ``session.prompt(message)`` when no token is given.
     With a token, a trip from any thread dismisses the prompt and this function
     raises :class:`PromptInterrupted`. EOFError and KeyboardInterrupt propagate
-    unchanged so callers keep their usual handling.
+    unchanged so callers keep their usual handling. ``default`` pre-fills the
+    input line with text the user can edit before sending.
     """
     if cancel is None:
-        return session.prompt(message)
+        return _prompt(session, message, default)
     if cancel.tripped:
         raise PromptInterrupted()
 
@@ -105,9 +62,16 @@ def prompt_interruptible(
 
     remove = cancel.add_listener(on_cancel)
     try:
-        return session.prompt(message)
+        return _prompt(session, message, default)
     finally:
         remove()
+
+
+def _prompt(session: PromptSession, message: str, default: str) -> str:
+    """Call the session's prompt, passing a default only when there is one."""
+    if default:
+        return session.prompt(message, default=default)
+    return session.prompt(message)
 
 
 def _dismiss_prompt(session: PromptSession) -> None:

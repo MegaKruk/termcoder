@@ -86,6 +86,10 @@ PAGE_HTML = """<!DOCTYPE html>
   #send { padding: 10px 16px; border-radius: 8px; border: 1px solid var(--accent);
           background: #1c2a38; color: var(--text); font: inherit; }
   #send:disabled { opacity: 0.45; }
+  #stop { display: none; padding: 10px 16px; border-radius: 8px;
+          border: 1px solid var(--bad); background: #2a1a1c; color: var(--text);
+          font: inherit; }
+  body.busy #stop { display: block; }
   .diff-add { color: var(--good); }
   .diff-del { color: var(--bad); }
 </style>
@@ -102,6 +106,7 @@ PAGE_HTML = """<!DOCTYPE html>
   <input id="box" type="text" autocomplete="off"
          placeholder="message or /command" disabled>
   <button id="send" disabled>send</button>
+  <button id="stop">stop</button>
 </footer>
 <script>
 "use strict";
@@ -338,6 +343,9 @@ function connect() {
 }
 
 send.onclick = submit;
+document.getElementById("stop").onclick = function () {
+  post({type: "interrupt"});
+};
 box.addEventListener("keydown", function (event) {
   if (event.key === "Enter") { event.preventDefault(); submit(); }
 });

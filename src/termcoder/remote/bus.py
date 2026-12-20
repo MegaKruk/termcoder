@@ -66,6 +66,7 @@ class EventBus:
         self._history: deque[Event] = deque(maxlen=history_limit)
         self._input: queue.Queue = queue.Queue()
         self._input_listeners: list[Callable[[], None]] = []
+        self._interrupt_listeners: list[Callable[[], None]] = []
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._pending: _PendingApproval | None = None
@@ -167,6 +168,33 @@ class EventBus:
             with self._lock:
                 if listener in self._input_listeners:
                     self._input_listeners.remove(listener)
+
+        return remove
+
+    # Remote interruption of a running turn
+
+    def request_interrupt(self) -> None:
+        """Ask the session to stop the turn in progress, if there is one.
+
+        Called when a remote client presses stop. Listeners are only
+        registered while a turn runs, so outside a turn this does nothing.
+        """
+        with self._lock:
+            listeners = list(self._interrupt_listeners)
+        for listener in listeners:
+            listener()
+
+    def add_interrupt_listener(
+        self, listener: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Register a callback for stop requests; returns its remover."""
+        with self._lock:
+            self._interrupt_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._interrupt_listeners:
+                    self._interrupt_listeners.remove(listener)
 
         return remove
 

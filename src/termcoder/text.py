@@ -25,4 +25,12 @@ def trim_output(text: str, head_chars: int, tail_chars: int) -> str:
     return "\n".join(parts)
 
 
-__all__ = ["trim_output"]
+def shorten(text: str, limit: int) -> str:
+    """Flatten text to one line and cut it to ``limit`` characters."""
+    flattened = " ".join(text.split())
+    if len(flattened) <= limit:
+        return flattened
+    return flattened[: max(0, limit - 3)] + "..."
+
+
+__all__ = ["shorten", "trim_output"]

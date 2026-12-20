@@ -14,6 +14,19 @@ stream = true
 # Safety cap on how many tool steps the agent may take within one user turn.
 max_tool_iterations = 25
 
+# How many read-only tool calls (reading files, searching) from one model
+# step run at the same time. Set to 1 to run them one after another.
+max_parallel_tools = 4
+
+# Esc stops a running turn, and what you type while a turn runs is queued and
+# sent when it ends. Set to false if your terminal misbehaves with it; Ctrl-C
+# still stops a turn.
+interrupt_keys = true
+
+# Give the agent a task-list tool from the start of every session. Off by
+# default; /todo switches it on for one session.
+todo_tool = false
+
 # Set to false to remove the run_command tool entirely, so the agent can never
 # run host shell commands.
 allow_run_command = true
@@ -90,6 +103,18 @@ auto_compact = true
 compact_threshold = 0.8
 keep_recent_turns = 3
 # summary_model = "ollama"
+# Before compaction, old tool results are cleared: once the context is more
+# than clear_threshold full, the results of tool calls in all but the last
+# clear_after_turns turns are shown to the model as short placeholders. What
+# you and the model said, and the tool calls themselves, stay. Switch it off
+# with clear_tool_results = false, or during a session with /context.
+clear_tool_results = true
+clear_threshold = 0.6
+clear_after_turns = 3
+# When the output of a command or an MCP tool is too long for the context,
+# the model gets its start and end, and the complete output is saved under
+# .termcoder/outputs/ where the model can read it back.
+save_long_outputs = true
 
 # Repository map. A token-budgeted overview of the workspace's most important
 # symbols, injected into the system prompt as a stable block. tokens is the

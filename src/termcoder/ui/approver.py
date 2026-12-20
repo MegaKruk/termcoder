@@ -13,6 +13,9 @@ answer clears the remote card, and every client sees how it was resolved.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable
+
 from prompt_toolkit import PromptSession
 
 from ..approval.types import ApprovalOutcome, ApprovalRequest, Decision
@@ -33,7 +36,11 @@ class ConsoleApprover:
         renderer: Renderer,
         prompt_session: PromptSession | None = None,
         bus: EventBus | None = None,
+        keyboard_free: Callable[[], contextlib.AbstractContextManager] | None = None,
     ):
+        # ``keyboard_free`` returns a context manager that keeps anything else
+        # from reading the keyboard while a prompt is open.
+        self._keyboard_free = keyboard_free or contextlib.nullcontext
         self._renderer = renderer
         self._prompt = prompt_session or PromptSession()
         self._bus = bus
@@ -43,10 +50,11 @@ class ConsoleApprover:
         if request.tool_name in self._approved_tools and not request.always_ask:
             return ApprovalOutcome(Decision.APPROVE_FOR_SESSION)
 
-        self._renderer.render_approval(request)
-        if self._bus is None:
-            return self._decide_local(request)
-        return self._decide_arbitrated(request, self._bus)
+        with self._keyboard_free():
+            self._renderer.render_approval(request)
+            if self._bus is None:
+                return self._decide_local(request)
+            return self._decide_arbitrated(request, self._bus)
 
     def forget(self, tool_names) -> None:
         """Drop session-wide approvals, for tools whose definition changed."""
