@@ -8,6 +8,8 @@ so the tool works without any cloud API key.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import tomllib
@@ -23,29 +25,49 @@ SNAPSHOTS_DIRNAME = "snapshots"
 CACHE_DIRNAME = "cache"
 HISTORY_FILENAME = "repl_history"
 
-# Matches the major version in a Gemini model string, for example the "3" in
-# "gemini/gemini-3.7-flash" or "vertex_ai/gemini-3-pro".
+# Model families that no longer accept sampling parameters such as
+# temperature. Sending one is at best ignored with a deprecation warning on
+# every call, and at worst rejected with an error:
+#
+# * Gemini 3 and later ("gemini/gemini-3.7-flash", "vertex_ai/gemini-4-carbon").
+# * Claude 4.7 and later ("claude-opus-4-7", "claude-sonnet-5-5"), which accept
+#   only the default values.
+# * OpenAI reasoning models: GPT-5 and later, and the o-series.
 _GEMINI_VERSION = re.compile(r"gemini-(\d+)")
+_CLAUDE_VERSION = re.compile(r"claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)")
+_GPT_VERSION = re.compile(r"gpt-(\d+)")
+_OPENAI_O_SERIES = re.compile(r"(?:^|/)o\d")
 
-# From Gemini 3 onward, temperature, top_p and top_k are deprecated: they are
-# ignored today and scheduled for removal, and sending them makes the provider
-# log a deprecation warning on every single call.
 _GEMINI_SAMPLING_DEPRECATED_FROM = 3
+_CLAUDE_SAMPLING_DEPRECATED_FROM = (4, 7)
+_GPT_SAMPLING_DEPRECATED_FROM = 5
+
+_OLLAMA_PREFIXES = ("ollama_chat/", "ollama/")
 
 
 def _deprecates_sampling_params(model: str) -> bool:
-    """Whether this model's provider has deprecated sampling parameters.
+    """Whether this model's provider no longer accepts sampling parameters.
 
     Detected from the model string rather than configured, so a user pointing
-    termcoder at a new Gemini model gets clean requests without having to know
-    about the deprecation. Unrecognized models are assumed to accept sampling
-    parameters, which is the safe default: the worst case is the previous
-    behavior.
+    termcoder at a new model gets clean requests without having to know about
+    the change. Unrecognized models are assumed to accept sampling parameters,
+    which is the safe default: the worst case is the previous behavior.
     """
-    match = _GEMINI_VERSION.search(model.lower())
-    if match is None:
+    name = model.lower()
+    match = _GEMINI_VERSION.search(name)
+    if match is not None:
+        return int(match.group(1)) >= _GEMINI_SAMPLING_DEPRECATED_FROM
+    match = _CLAUDE_VERSION.search(name)
+    if match is not None:
+        version = (int(match.group(1)), int(match.group(2) or 0))
+        return version >= _CLAUDE_SAMPLING_DEPRECATED_FROM
+    if name.startswith(_OLLAMA_PREFIXES):
+        # A local model with a similar name ("ollama_chat/gpt-oss") samples.
         return False
-    return int(match.group(1)) >= _GEMINI_SAMPLING_DEPRECATED_FROM
+    match = _GPT_VERSION.search(name)
+    if match is not None:
+        return int(match.group(1)) >= _GPT_SAMPLING_DEPRECATED_FROM
+    return _OPENAI_O_SERIES.search(name) is not None
 
 
 @dataclass(frozen=True)
@@ -63,8 +85,13 @@ class ModelConfig:
 
     Setting ``temperature`` to nothing omits it from the request entirely.
     That is the right choice for model families that no longer accept sampling
-    parameters; the Gemini 3 line is detected automatically, so it needs no
-    configuration.
+    parameters; the common ones (Gemini 3+, Claude 4.7+, OpenAI GPT-5+ and
+    o-series) are detected automatically, so they need no configuration.
+
+    ``context_window`` is the token budget termcoder manages: compaction
+    triggers against it, and for Ollama models it is also sent as ``num_ctx``,
+    because Ollama otherwise picks a context size from the available memory
+    (as little as 4096 tokens) and silently drops whatever does not fit.
     """
 
     name: str
@@ -93,6 +120,35 @@ class ModelConfig:
             return False
         return not _deprecates_sampling_params(self.model)
 
+    def is_ollama(self) -> bool:
+        """Whether this model is served by a local Ollama instance."""
+        return self.model.lower().startswith(_OLLAMA_PREFIXES)
+
+    def replayed_reasoning_fields(self) -> tuple[str, ...]:
+        """Which reasoning fields to send back while a turn is in progress.
+
+        A few providers need the model's reasoning returned alongside tool
+        results within the same turn: Anthropic expects its signed thinking
+        blocks back, and DeepSeek rejects the request when ``reasoning_content``
+        is missing. Everyone else gets nothing replayed. That includes local
+        Ollama models, whose guidance is to keep only the final answer in
+        history, and OpenAI-style APIs, which do not accept these fields.
+        """
+        name = self.model.lower()
+        if self.is_ollama():
+            return ()
+        if "claude" in name:
+            return ("thinking_blocks",)
+        if name.startswith(("deepseek/", "openrouter/")):
+            return ("reasoning_content",)
+        return ()
+
+    def ollama_model_name(self) -> str | None:
+        """The model name as Ollama knows it, or None for other providers."""
+        if not self.is_ollama():
+            return None
+        return self.model.split("/", 1)[1]
+
     def to_completion_kwargs(self) -> dict:
         """Build the keyword arguments passed to the LiteLLM completion call.
 
@@ -109,6 +165,8 @@ class ModelConfig:
             kwargs["temperature"] = self.temperature
         if self.max_tokens is not None:
             kwargs["max_tokens"] = self.max_tokens
+        if self.is_ollama() and self.context_window:
+            kwargs["num_ctx"] = self.context_window
         if self.api_base:
             kwargs["api_base"] = self.api_base
         key = self.resolve_api_key()
@@ -136,6 +194,37 @@ class SandboxSettings:
     cpus: float = 2.0
     pids_limit: int = 256
     read_only: bool = False
+
+
+@dataclass(frozen=True)
+class CommandOutputSettings:
+    """Settings for showing a command's terminal output to the user.
+
+    The model always receives a command's output; this only controls whether
+    the user sees it too. Off by default so the terminal stays compact, in
+    which case only the exit code is shown. ``head_chars`` and ``tail_chars``
+    bound how much of each stream (stdout, stderr) is printed: the first and
+    the last that many characters, with the middle elided. Setting one of them
+    to 0 shows only the other end; setting both to 0 removes the limit.
+    """
+
+    show: bool = False
+    head_chars: int = 1500
+    tail_chars: int = 1500
+
+    def describe(self) -> str:
+        """A short phrase for status lines, for example 'on (last 500 characters)'."""
+        if not self.show:
+            return "off"
+        if self.head_chars and self.tail_chars:
+            limit = f"first {self.head_chars} + last {self.tail_chars} characters"
+        elif self.head_chars:
+            limit = f"first {self.head_chars} characters"
+        elif self.tail_chars:
+            limit = f"last {self.tail_chars} characters"
+        else:
+            limit = "everything"
+        return f"on ({limit} of each stream)"
 
 
 @dataclass(frozen=True)
@@ -246,21 +335,81 @@ class RemoteSettings:
 
 @dataclass(frozen=True)
 class MCPServerConfig:
-    """Connection settings for a single MCP server (stdio transport).
+    """Connection settings for a single MCP server.
 
-    The server runs as a local subprocess: ``command`` plus ``args``, with an
-    optional ``env`` and working directory. Keeping servers local is the
-    privacy-preserving default; only configure servers from trusted sources,
-    since their tools are model-controlled.
+    A server is reached in one of two ways. With ``command`` it runs as a local
+    subprocess (stdio transport): ``command`` plus ``args``, with an optional
+    ``env`` and working directory. Keeping servers local is the
+    privacy-preserving default. With ``url`` it is reached over Streamable
+    HTTP, which sends tool arguments to that address; ``auth_token_env`` names
+    an environment variable holding a bearer token for it.
+
+    Only configure servers from trusted sources, since their tools are
+    model-controlled. Every tool needs approval unless it is opted out:
+    ``auto_approve`` lists tool names that run without asking, and
+    ``trust_read_only`` lets tools the server itself marks read-only run
+    without asking. That mark is the server's own claim, so only enable it for
+    a server you trust. ``enabled_tools`` and ``disabled_tools`` limit which of
+    the server's tools the agent sees at all.
     """
 
     name: str
-    command: str
+    command: str = ""
     args: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
     cwd: str | None = None
+    url: str = ""
+    auth_token_env: str = ""
     enabled: bool = True
     startup_timeout: float = 30.0
+    call_timeout: float = 120.0
+    enabled_tools: tuple[str, ...] = ()
+    disabled_tools: tuple[str, ...] = ()
+    auto_approve: tuple[str, ...] = ()
+    trust_read_only: bool = False
+
+    def launch_description(self) -> str:
+        """Exactly what connecting to this server does, for the user to review.
+
+        Environment variable names are shown but not their values, which may
+        be secrets.
+        """
+        if self.url:
+            auth = f" (bearer token from ${self.auth_token_env})" if self.auth_token_env else ""
+            return f"connect to {self.url}{auth}"
+        parts = [self.command, *self.args]
+        text = "run: " + " ".join(_quote_arg(part) for part in parts)
+        if self.cwd:
+            text += f"  (in {self.cwd})"
+        if self.env:
+            text += "  (sets " + ", ".join(sorted(self.env)) + ")"
+        return text
+
+    def launch_fingerprint(self) -> str:
+        """A digest of everything that decides what connecting executes.
+
+        Used to remember that the user approved this exact server definition,
+        and to notice when it changes.
+        """
+        payload = json.dumps(
+            [self.command, list(self.args), sorted(self.env.items()), self.cwd,
+             self.url, self.auth_token_env],
+            ensure_ascii=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def allows_tool(self, tool_name: str) -> bool:
+        """Whether the agent may see this tool at all."""
+        if tool_name in self.disabled_tools:
+            return False
+        return not self.enabled_tools or tool_name in self.enabled_tools
+
+
+def _quote_arg(value: str) -> str:
+    """Quote an argument for display when it contains spaces or is empty."""
+    if value and not any(ch.isspace() for ch in value):
+        return value
+    return json.dumps(value)
 
 
 @dataclass(frozen=True)
@@ -278,6 +427,9 @@ class AppConfig:
     show_usage: bool = True
     show_thinking: bool = False
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
+    command_output: CommandOutputSettings = field(
+        default_factory=CommandOutputSettings
+    )
     context: ContextSettings = field(default_factory=ContextSettings)
     repomap: RepoMapSettings = field(default_factory=RepoMapSettings)
     memory: MemorySettings = field(default_factory=MemorySettings)
@@ -330,31 +482,50 @@ class AppConfig:
         return self.config_dir / HISTORY_FILENAME
 
 
+# The context budget used for the built-in cloud models. Their real windows
+# are around a million tokens, but a conversation that grows that far is slow
+# and expensive on every single request; compaction against a smaller budget
+# keeps sessions cheap. Raise context_window in config to use more.
+_CLOUD_CONTEXT_BUDGET = 200_000
+
+
 def default_models() -> dict[str, ModelConfig]:
     """Return the built-in model registry.
 
     Ollama is listed first and used as the default so the tool runs fully
     locally without any cloud credentials. Cloud providers are opt-in and only
-    activate when their API key environment variable is set.
+    activate when their API key environment variable is set. Cloud models get
+    no temperature: current model families accept only their default sampling
+    settings.
     """
     return {
         "ollama": ModelConfig(
             name="ollama",
-            model="ollama_chat/llama3.1",
+            model="ollama_chat/qwen3-coder:30b",
             api_base="http://localhost:11434",
-            context_window=8192,
+            context_window=32768,
         ),
         "openai": ModelConfig(
             name="openai",
-            model="gpt-4o",
+            model="gpt-6.2-sol",
             api_key_env="OPENAI_API_KEY",
-            context_window=128000,
+            temperature=None,
+            context_window=_CLOUD_CONTEXT_BUDGET,
         ),
         "anthropic": ModelConfig(
             name="anthropic",
-            model="claude-3-5-sonnet-20241022",
+            model="claude-sonnet-5-5",
             api_key_env="ANTHROPIC_API_KEY",
-            context_window=200000,
+            temperature=None,
+            context_window=_CLOUD_CONTEXT_BUDGET,
+            reasoning_effort="medium",
+        ),
+        "gemini": ModelConfig(
+            name="gemini",
+            model="gemini/gemini-4-carbon",
+            api_key_env="GEMINI_API_KEY",
+            temperature=None,
+            context_window=_CLOUD_CONTEXT_BUDGET,
         ),
     }
 
@@ -388,6 +559,20 @@ def _sandbox_from_toml(raw: dict) -> SandboxSettings:
         cpus=float(raw.get("cpus", base.cpus)),
         pids_limit=int(raw.get("pids_limit", base.pids_limit)),
         read_only=bool(raw.get("read_only", base.read_only)),
+    )
+
+
+def _command_output_from_toml(raw: dict) -> CommandOutputSettings:
+    """Build CommandOutputSettings from a TOML table, falling back to defaults."""
+    base = CommandOutputSettings()
+    head = int(raw.get("head_chars", base.head_chars))
+    tail = int(raw.get("tail_chars", base.tail_chars))
+    if head < 0 or tail < 0:
+        raise ConfigError(
+            "command_output.head_chars and tail_chars must be 0 or greater."
+        )
+    return CommandOutputSettings(
+        show=bool(raw.get("show", base.show)), head_chars=head, tail_chars=tail
     )
 
 
@@ -472,8 +657,9 @@ def _remote_from_toml(raw: dict) -> RemoteSettings:
 def _mcp_servers_from_toml(raw: object) -> tuple[MCPServerConfig, ...]:
     """Build MCP server configs from a list of TOML tables.
 
-    Each table needs a ``name`` and a ``command``; malformed entries raise a
-    ConfigError so problems surface at load time rather than during a session.
+    Each table needs a ``name`` and either a ``command`` or a ``url``; malformed
+    entries raise a ConfigError so problems surface at load time rather than
+    during a session.
     """
     if not raw:
         return ()
@@ -486,16 +672,27 @@ def _mcp_servers_from_toml(raw: object) -> tuple[MCPServerConfig, ...]:
     if not isinstance(raw, list):
         raise ConfigError("mcp_servers must be a list of server tables.")
     servers: list[MCPServerConfig] = []
+    seen: set[str] = set()
     for entry in raw:
         if not isinstance(entry, dict):
             raise ConfigError("Each MCP server must be a table of settings.")
         name = str(entry.get("name", "")).strip()
         command = str(entry.get("command", "")).strip()
-        if not name or not command:
-            raise ConfigError("Each MCP server needs a name and a command.")
-        args = entry.get("args", [])
-        if isinstance(args, str):
-            args = [args]
+        url = str(entry.get("url", "")).strip()
+        if not name:
+            raise ConfigError("Each MCP server needs a name.")
+        if name in seen:
+            raise ConfigError(f"MCP server name '{name}' is used more than once.")
+        seen.add(name)
+        if bool(command) == bool(url):
+            raise ConfigError(
+                f"MCP server '{name}' needs either a command (to run it locally) "
+                "or a url (to connect over HTTP), and not both."
+            )
+        if url and not url.lower().startswith(("http://", "https://")):
+            raise ConfigError(
+                f"MCP server '{name}' url must start with http:// or https://."
+            )
         env = entry.get("env", {})
         if not isinstance(env, dict):
             raise ConfigError(f"MCP server '{name}' env must be a table.")
@@ -503,14 +700,30 @@ def _mcp_servers_from_toml(raw: object) -> tuple[MCPServerConfig, ...]:
             MCPServerConfig(
                 name=name,
                 command=command,
-                args=tuple(str(item) for item in args),
+                args=_string_tuple(entry.get("args", [])),
                 env={str(key): str(value) for key, value in env.items()},
                 cwd=str(entry["cwd"]) if entry.get("cwd") else None,
+                url=url,
+                auth_token_env=str(entry.get("auth_token_env", "")).strip(),
                 enabled=bool(entry.get("enabled", True)),
                 startup_timeout=float(entry.get("startup_timeout", 30.0)),
+                call_timeout=float(entry.get("call_timeout", 120.0)),
+                enabled_tools=_string_tuple(entry.get("enabled_tools", [])),
+                disabled_tools=_string_tuple(entry.get("disabled_tools", [])),
+                auto_approve=_string_tuple(entry.get("auto_approve", [])),
+                trust_read_only=bool(entry.get("trust_read_only", False)),
             )
         )
     return tuple(servers)
+
+
+def _string_tuple(value: object) -> tuple[str, ...]:
+    """Accept a TOML string or list of strings as a tuple of strings."""
+    if isinstance(value, str):
+        return (value,)
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(str(item) for item in value)
 
 
 def load_config(workspace: Path, model_override: str | None = None) -> AppConfig:
@@ -548,6 +761,7 @@ def load_config(workspace: Path, model_override: str | None = None) -> AppConfig
         show_usage=bool(data.get("show_usage", True)),
         show_thinking=bool(data.get("show_thinking", False)),
         sandbox=_sandbox_from_toml(data.get("sandbox") or {}),
+        command_output=_command_output_from_toml(data.get("command_output") or {}),
         context=_context_from_toml(data.get("context") or {}),
         repomap=_repomap_from_toml(data.get("repomap") or {}),
         memory=_memory_from_toml(data.get("memory") or {}),
