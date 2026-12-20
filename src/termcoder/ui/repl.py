@@ -9,6 +9,9 @@ which keeps every other module small and independent.
 
 from __future__ import annotations
 
+import contextlib
+import sys
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
@@ -21,7 +24,7 @@ from ..agent.loop import Agent
 from ..agent.system_prompt import build_system_prompt
 from ..config import AppConfig
 from ..context import ContextManager, TokenCounter
-from ..errors import ConfigError, ProviderError, TermcoderError
+from ..errors import ConfigError, ProviderError, TermcoderError, TurnInterrupted
 from ..approval.types import ApprovalRequest
 from ..mcp import (
     MCPClient,
@@ -53,15 +56,18 @@ from ..sandbox.runner import (
     build_command_runner,
 )
 from ..semantic import SemanticIndex, lancedb_available
+from ..sessions.outputs import OutputStore
 from ..sessions.store import SessionStore
 from ..skills import SkillRegistry
 from ..snapshots.store import NullSnapshotStore, SnapshotStore
 from ..tools import build_default_registry
 from ..tools.base import ToolContext
+from ..tools.todos import TODO_TOOL_NAME, TodoList, UpdateTodosTool
 from ..workspace.paths import WorkspaceGuard
 from .approver import ConsoleApprover
 from .broadcast import BroadcastingRenderer
 from .interruptible import CancelToken, PromptInterrupted, prompt_interruptible
+from .keys import TurnKeys
 from .renderer import Renderer
 
 _MIN_TOOL_RESULT_CHARS = 6_000
@@ -108,9 +114,20 @@ class Repl:
             command_output=lambda: self._command_output,
         )
         self._prompt = PromptSession(history=FileHistory(str(config.history_path)))
+        # Keyboard state around turns: the watcher of the running turn, the
+        # messages typed during a turn that are waiting to be sent, and text
+        # to place in the next prompt.
+        self._turn_keys: TurnKeys | None = None
+        self._queued_inputs: deque[str] = deque()
+        self._prefill = ""
         self._approver = ConsoleApprover(
-            self._renderer, prompt_session=self._prompt, bus=self._bus
+            self._renderer,
+            prompt_session=self._prompt,
+            bus=self._bus,
+            keyboard_free=self._keyboard_free,
         )
+        self._todos = TodoList(on_change=self._save_todos)
+        self._clear_tool_results = config.context.clear_tool_results
         self._store = SessionStore(config.sessions_dir)
         self._workspace = WorkspaceGuard(config.workspace)
         self._runner = build_command_runner(config.sandbox, config.workspace)
@@ -127,6 +144,8 @@ class Repl:
         self._capabilities: dict[str, ModelCapabilities | None] = {}
         self._no_reasoning_notified: set[str] = set()
         self._mcp_tool_count = self._connect_mcp_servers()
+        if config.todo_tool:
+            self._tools.register(UpdateTodosTool(self._todos))
         self._context = ToolContext(
             workspace=self._workspace,
             approver=self._approver,
@@ -159,6 +178,11 @@ class Repl:
         self._report_model_limits()
         self._maybe_auto_index()
         self._show_understanding_status()
+        if self._interrupt_keys_usable():
+            self._renderer.status(
+                "keys: Esc stops a running turn; what you type meanwhile is "
+                "sent when it ends"
+            )
         self._start_remote()
         try:
             self._loop()
@@ -208,14 +232,25 @@ class Repl:
         and the line, or None as the line when the terminal signals EOF.
         """
         while True:
+            if self._queued_inputs:
+                line = self._queued_inputs.popleft()
+                self._echo_queued_input(line)
+                return ("terminal", line)
             queued = self._bus.poll_input()
             if queued is not None:
                 return ("remote", queued.text)
             cancel = CancelToken()
             remove = self._bus.add_input_listener(cancel.trip)
+            prefill, self._prefill = self._prefill, ""
             try:
-                line = prompt_interruptible(self._prompt, self._input_prompt(), cancel)
+                line = prompt_interruptible(
+                    self._prompt, self._input_prompt(), cancel, default=prefill
+                )
             except PromptInterrupted:
+                # A remote message arrived; what was typed so far is not
+                # recoverable from the dismissed prompt, but the text carried
+                # over from the last turn is.
+                self._prefill = prefill
                 continue
             except EOFError:
                 return ("terminal", None)
@@ -233,6 +268,17 @@ class Repl:
                 ("bold ansicyan", "you"),
                 ("ansicyan", f" {self._renderer.glyphs.prompt} "),
             ]
+        )
+
+    def _echo_queued_input(self, line: str) -> None:
+        """Show a message that was typed during the previous turn.
+
+        It was typed without being displayed, so it is shown now, as it is
+        sent. The caller publishes it to remote clients like any other input.
+        """
+        self._renderer.console.print(
+            f"\nyou {self._renderer.glyphs.prompt} {line}",
+            style="cyan", markup=False, highlight=False,
         )
 
     def _echo_remote_input(self, line: str) -> None:
@@ -260,8 +306,13 @@ class Repl:
         self._usage.begin_turn()
         reasoning_before = self._renderer.thinking_chars_received
         self._busy = True
+        cancel = CancelToken()
+        remove_remote_stop = self._bus.add_interrupt_listener(cancel.trip)
+        keys = self._start_turn_keys(cancel)
+        completed = False
         try:
-            self._agent.run_turn(line)
+            self._agent.run_turn(line, cancel=cancel)
+            completed = True
         except ProviderError as exc:
             self._renderer.error(str(exc))
             self._renderer.warning(
@@ -270,14 +321,195 @@ class Repl:
                 "pulled. For cloud models, check the API key environment "
                 "variable."
             )
-        except KeyboardInterrupt:
-            self._renderer.warning("Interrupted this turn.")
+        except (TurnInterrupted, KeyboardInterrupt):
+            # Tripping the token also stops anything still running in the
+            # background for this turn.
+            cancel.trip()
+            self._renderer.warning(
+                "Interrupted. What was done so far is kept; send a message to "
+                "continue or to change direction."
+            )
         finally:
+            remove_remote_stop()
+            self._finish_turn_keys(keys, completed)
             self._busy = False
             if self._config.show_usage and self._usage.turn.calls:
                 self._renderer.usage(self._usage.turn, self._usage.session)
             if self._renderer.thinking_chars_received == reasoning_before:
                 self._note_missing_reasoning()
+
+    # Keyboard during a turn
+
+    def _interrupt_keys_usable(self) -> bool:
+        """Whether the keyboard can be watched while a turn runs."""
+        if not self._config.interrupt_keys:
+            return False
+        try:
+            return sys.stdin.isatty()
+        except (AttributeError, ValueError):
+            return False
+
+    def _start_turn_keys(self, cancel: CancelToken) -> TurnKeys | None:
+        """Start watching the keyboard for this turn, if that is possible."""
+        if not self._interrupt_keys_usable():
+            return None
+        # Text left unfinished in an earlier turn is carried into this one, so
+        # typing simply continues it. This happens when a queued message
+        # starts the next turn before the prompt is shown again.
+        keys = TurnKeys(
+            on_interrupt=cancel.trip,
+            on_line=self._renderer.queued,
+            initial_text=self._prefill,
+        )
+        if not keys.start():
+            keys.stop()
+            return None
+        self._prefill = ""
+        self._turn_keys = keys
+        return keys
+
+    def _finish_turn_keys(self, keys: TurnKeys | None, completed: bool) -> None:
+        """Stop the watcher and decide what happens to what was typed.
+
+        After a turn that ran to its end, finished lines are sent as the next
+        messages. After an interrupted or failed turn nothing is sent on its
+        own: everything typed, including lines still waiting from earlier
+        turns, goes into the next prompt, since the user most likely wants to
+        reconsider it.
+        """
+        self._turn_keys = None
+        lines: list[str] = []
+        unfinished = self._prefill
+        if keys is not None:
+            keys.stop()
+            lines = keys.typed.take_lines()
+            unfinished = keys.typed.take_unfinished()
+        if completed:
+            self._queued_inputs.extend(lines)
+            self._prefill = unfinished
+            return
+        waiting = [*self._queued_inputs, *lines]
+        self._queued_inputs.clear()
+        self._prefill = " ".join([*waiting, unfinished]).strip()
+
+    def _keyboard_free(self) -> contextlib.AbstractContextManager:
+        """Keep the turn's key watcher off the keyboard while a prompt is open."""
+        keys = self._turn_keys
+        if keys is None:
+            return contextlib.nullcontext()
+        return keys.suspended()
+
+    # The agent's task list
+
+    def _save_todos(self, items: list[dict]) -> None:
+        self._session.set_todos(items)
+
+    def _todo_tool_on(self) -> bool:
+        return TODO_TOOL_NAME in self._tools.names()
+
+    def _set_todo_tool(self, enabled: bool) -> None:
+        if enabled == self._todo_tool_on():
+            return
+        if enabled:
+            self._tools.register(UpdateTodosTool(self._todos))
+        else:
+            self._tools.unregister(TODO_TOOL_NAME)
+        # The system prompt lists the tool names.
+        self._rebuild_prompt_dependents()
+
+    def _cmd_todo(self, argument: str = "") -> None:
+        """Show the task list, switch the task-list tool, or plan a task."""
+        text = argument.strip()
+        choice = text.lower()
+        if not text:
+            state = "on" if self._todo_tool_on() else "off"
+            self._renderer.info(f"Task-list tool: {state}.")
+            if len(self._todos):
+                self._renderer.plain(self._todos.render())
+                self._renderer.status(self._todos.summary())
+            elif self._todo_tool_on():
+                self._renderer.status("The task list is empty.")
+            else:
+                self._renderer.status(
+                    "Start a planned task with /todo <what to do>, or switch "
+                    "the tool on with /todo on."
+                )
+            return
+        if choice == "on":
+            self._set_todo_tool(True)
+            self._renderer.info(
+                "Task-list tool on: the agent can keep a task list for work "
+                "with several steps."
+            )
+            return
+        if choice == "off":
+            self._set_todo_tool(False)
+            self._renderer.info("Task-list tool off. The list itself is kept.")
+            return
+        if choice == "clear":
+            self._todos.replace([])
+            self._renderer.info("Task list cleared.")
+            return
+        self._set_todo_tool(True)
+        self._run_turn(
+            "Plan this task with a task list and then carry it out. First call "
+            f"{TODO_TOOL_NAME} with the steps. Then work through them one at a "
+            "time, keeping the list up to date: mark the step you are working "
+            "on as in_progress and each finished step as done.\n\n"
+            f"Task: {text}"
+        )
+
+    # Context status
+
+    def _cmd_context(self, argument: str = "") -> None:
+        """Show how full the context is, or switch tool-result clearing."""
+        words = argument.lower().split()
+        if words[:1] == ["clearing"] and words[1:] in (["on"], ["off"]):
+            self._clear_tool_results = words[1] == "on"
+            self._context_manager.set_clear_tool_results(self._clear_tool_results)
+            self._renderer.status(
+                f"clearing of old tool results: {words[1]}"
+            )
+            return
+        if words:
+            self._renderer.warning(
+                "Usage: /context, /context clearing on or /context clearing off."
+            )
+            return
+        meta = self._session.meta
+        settings = self._config.context
+        window = self._config.model().context_window
+        used = self._context_manager.estimate_tokens(self._session)
+        size = f"about {used:,} tokens"
+        if window:
+            size += f" of {window:,} ({used * 100 // window}%)"
+        if self._clear_tool_results:
+            clearing = (
+                f"on: past {settings.clear_threshold:.0%} full, tool results "
+                f"older than {settings.clear_after_turns} turn(s) are cleared"
+            )
+        else:
+            clearing = "off"
+        compaction = (
+            f"on: past {settings.compact_threshold:.0%} full, all but the last "
+            f"{settings.keep_recent_turns} turn(s) are summarized"
+            if settings.auto_compact
+            else "off (use /compact)"
+        )
+        rows = [
+            ("in context", size),
+            ("messages", f"{self._session.message_count} in this session"),
+            ("summarized", f"the first {meta.summary_through} message(s)"
+             if meta.summary_through else "nothing yet"),
+            ("tool results cleared", f"in the first {meta.cleared_through} message(s)"
+             if meta.cleared_through else "none yet"),
+            ("clearing", clearing),
+            ("compaction", compaction),
+            ("saved outputs", f"{len(meta.saved_outputs)} file(s)"),
+        ]
+        self._renderer.table(rows, title="Context")
+        for entry in meta.saved_outputs[-5:]:
+            self._renderer.tool_progress(str(entry.get("path")))
 
     def _sandbox_label(self) -> str:
         if not self._config.allow_run_command:
@@ -810,6 +1042,9 @@ class Repl:
             summarizer=self._build_summarizer(),
             token_counter=self._token_counter,
             system_prompt_tokens=self._token_counter.count_text(self._system_prompt),
+            clear_tool_results=self._clear_tool_results,
+            clear_threshold=settings.clear_threshold,
+            clear_after_turns=settings.clear_after_turns,
         )
 
     def _build_snapshots(self):
@@ -829,6 +1064,18 @@ class Repl:
             max_iterations=self._config.max_tool_iterations,
             context_manager=self._context_manager,
             max_tool_result_chars=self._max_tool_result_chars(),
+            max_parallel_tools=self._config.max_parallel_tools,
+            outputs=self._build_output_store(),
+            # The list is only restated to the model while the tool is on.
+            todos=self._todos if self._todo_tool_on() else None,
+        )
+
+    def _build_output_store(self) -> OutputStore | None:
+        """Where this session's long tool outputs are saved, if enabled."""
+        if not self._config.context.save_long_outputs:
+            return None
+        return OutputStore(
+            self._config.outputs_dir / self._session.meta.id, self._config.workspace
         )
 
     def _max_tool_result_chars(self) -> int:
@@ -850,6 +1097,7 @@ class Repl:
     def _rebind_session(self) -> None:
         """Refresh per-session state after the active session changes."""
         self._usage.reset()
+        self._todos.load(self._session.meta.todos)
         self._snapshots = self._build_snapshots()
         self._context.snapshots = self._snapshots
         self._agent = self._build_agent()
@@ -924,6 +1172,18 @@ class Repl:
                 "/mcp [refresh]",
                 "List MCP servers, or reload their tools and show what changed.",
                 self._cmd_mcp,
+            ),
+            SlashCommand(
+                "/todo [task|on|off|clear]",
+                "Plan a task with a task list, show the list, or switch the "
+                "task-list tool.",
+                self._cmd_todo,
+            ),
+            SlashCommand(
+                "/context [clearing on|off]",
+                "Show how full the context is, or switch clearing of old tool "
+                "results.",
+                self._cmd_context,
             ),
             SlashCommand("/tools", "List the available tools.", self._cmd_tools),
             SlashCommand("/clear", "Clear the screen.", self._cmd_clear),

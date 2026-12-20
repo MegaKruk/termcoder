@@ -20,6 +20,12 @@ Core assistant:
 - Core tools: read_file, list_directory, find_files, search_text (ripgrep
   with a built-in fallback and a per-search include glob), write_file,
   edit_file, and run_command.
+- Esc stops a running turn cleanly, and what you type while the agent works is
+  queued for afterwards.
+- Read-only tool calls of one step run in parallel.
+- Context management: long command output saved to files the model can read
+  back, clearing of old tool results, and summarizing of older turns.
+- An optional task list the agent keeps for multi-step work (`/todo`).
 - Workspace confinement: every path is validated and cannot escape the
   workspace directory.
 - Approval gate: every file write and shell command shows a diff or the exact
@@ -326,10 +332,78 @@ See `.env.example` for the format.
 /output [on|off|head N|tail N|all]  Toggle showing command output, or set how much to show.
 /sandbox [on|off]                   Show where commands run, or switch the sandbox off and on.
 /remote                             Show the remote control status and phone URL.
+/todo [task|on|off|clear]           Plan a task with a task list, show the list, or switch the task-list tool.
+/context [clearing on|off]          Show how full the context is, or switch clearing of old tool results.
 /tools                              List the available tools.
 /clear                              Clear the screen.
 /exit, /quit                        Leave termcoder.
 ```
+
+### Stopping a turn and typing ahead
+
+Press Esc while the agent is working to stop the turn. Ctrl-C does the same.
+The model's reply is cut off, a running command is killed (in the sandbox, the
+container is removed), and you get the prompt back. Everything done up to that
+point is kept: file changes stay (use `/undo` to revert them), the part of the
+reply that was already written stays in the conversation marked as
+interrupted, and the next message continues from there.
+
+You can also type while the agent works. What you type is not shown until the
+turn ends, because it would be mixed into the reply:
+
+- finish a line with Enter and it is queued; a note confirms it, and it is sent
+  as your next message when the turn ends;
+- text without Enter appears in the next prompt for you to finish;
+- if you stop the turn with Esc, nothing is sent on its own: queued lines are
+  put back into the prompt so you can reconsider them.
+
+While an approval question is open the keyboard belongs to that question as
+before. With remote control on, the phone page has a stop button during a turn.
+If your terminal misbehaves with this, set `interrupt_keys = false` in the
+config; Ctrl-C keeps working.
+
+### Task list
+
+For work with several steps you can have the agent keep a task list. It is off
+by default and switched on per session:
+
+- `/todo <task>` switches it on and starts the task with the instruction to
+  plan it as a list first and tick the steps off while working;
+- `/todo` shows the current list, `/todo clear` empties it;
+- `/todo on` and `/todo off` switch the tool without starting anything.
+
+The list is stored with the session, so it is still there after `/resume`, and
+it is kept in front of the model when older turns are summarized. Set
+`todo_tool = true` in the config to have the tool available in every session.
+
+### Context management
+
+Three things keep long sessions within the model's context window. `/context`
+shows the current state.
+
+- **Long output goes to a file.** When the output of a command or an MCP tool
+  is too long, the model gets its start and end, and the complete output is
+  saved under `.termcoder/outputs/<session>/`. The result tells the model the
+  path, and it can read any part back with `read_file`. The path is not lost
+  later: when the result is cleared the placeholder names the file, and when
+  the turn is summarized the file is listed in the system prompt. Switch off
+  with `save_long_outputs = false` under `[context]`. The files are plain text
+  and can be deleted when a session is no longer needed.
+- **Old tool results are cleared.** Once the context is more than 60% full,
+  the results of tool calls in all but the last 3 turns are replaced by a short
+  placeholder in what the model is sent. Your messages, the model's replies and
+  the tool calls themselves stay, and the session file on disk is not changed.
+  Clearing only moves forward when the threshold is passed again, so prompt
+  caching keeps working in between. Switch it during a session with
+  `/context clearing off` and `/context clearing on`, or set
+  `clear_tool_results`, `clear_threshold` and `clear_after_turns` under
+  `[context]`.
+- **Older turns are summarized** (compaction) at 80%, as before.
+
+When the model asks for several read-only tools in one step (reading files,
+searching), they run at the same time, up to `max_parallel_tools` (4 by
+default; 1 runs them one after another). Tools that change anything, and
+commands, always run one at a time and in order.
 
 ### Seeing command output
 
@@ -583,6 +657,9 @@ dim block on both at once (off by default so the view stays clean). If the phone
 screen sleeps or the network drops, the page reconnects on its own and the
 server replays the recent backlog so the view catches up.
 
+While a turn is running the page shows a stop button, which stops the turn the
+same way Esc does in the terminal.
+
 Use `/remote` at any time to reprint the address, and see the remote status.
 
 Security note: this is meant for a trusted home or office network. The URL
@@ -638,10 +715,12 @@ src/termcoder/
   providers/       LiteLLM client and setup (the only place LiteLLM is used),
                    plus the Ollama capability lookup.
   text.py          Head-and-tail trimming of long output.
-  sessions/        Per-chat JSON Lines storage.
+  cancel.py        The cancel token used to stop a running turn.
+  sessions/        Per-chat JSON Lines storage, and saved long tool outputs.
   agent/           The agent loop and the system prompt.
-  ui/              Rich rendering, the approval prompt, the REPL, and the
-                   broadcasting renderer plus interruptible prompt for remote.
+  ui/              Rich rendering, the approval prompt, the REPL, the key
+                   watcher for running turns, and the broadcasting renderer
+                   plus interruptible prompt for remote.
   cli.py           The command-line entry point.
 ```
 

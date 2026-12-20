@@ -47,6 +47,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
@@ -54,12 +55,15 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..cancel import CancelToken
+from ..errors import TurnInterrupted
 from ..config import MCPServerConfig
 
 # Upper bound on pages fetched while listing a server's tools, so a server
 # with a pagination bug cannot keep the session from starting.
 _MAX_TOOL_PAGES = 50
 _CLOSE_TIMEOUT_S = 5.0
+_CANCEL_POLL_S = 0.1
 _INSTRUCTIONS_LIMIT = 4000
 
 
@@ -173,16 +177,42 @@ class _BackgroundLoop:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
-    def run(self, coro, timeout: float | None = None) -> Any:
+    def run(
+        self,
+        coro,
+        timeout: float | None = None,
+        cancel: CancelToken | None = None,
+    ) -> Any:
         """Run a coroutine on the loop and block for its result.
 
         On timeout the coroutine is cancelled, so an abandoned request does
-        not keep running against the server.
+        not keep running against the server. The same happens when ``cancel``
+        trips first, in which case TurnInterrupted is raised.
         """
         future: Future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        if cancel is None:
+            try:
+                return future.result(timeout=timeout)
+            except TimeoutError:
+                future.cancel()
+                raise
+        deadline = None if timeout is None else time.monotonic() + timeout
         try:
-            return future.result(timeout=timeout)
-        except TimeoutError:
+            while True:
+                if cancel.tripped:
+                    raise TurnInterrupted()
+                step = _CANCEL_POLL_S
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    step = min(step, remaining)
+                try:
+                    return future.result(timeout=step)
+                except TimeoutError:
+                    if future.done():
+                        raise
+        except BaseException:
             future.cancel()
             raise
 
@@ -529,15 +559,27 @@ class MCPClient:
             ) from exc
         return after, diff_tools(before, after)
 
-    def call_tool(self, server: str, tool_name: str, arguments: dict) -> MCPCallResult:
-        """Call a tool on a connected server and return its rendered result."""
+    def call_tool(
+        self,
+        server: str,
+        tool_name: str,
+        arguments: dict,
+        cancel: CancelToken | None = None,
+    ) -> MCPCallResult:
+        """Call a tool on a connected server and return its rendered result.
+
+        When ``cancel`` trips while the call is running, the request is
+        cancelled and TurnInterrupted is raised.
+        """
         connection = self._connection(server)
         timeout = connection._config.call_timeout
         try:
             return self._loop.run(
-                connection.call(tool_name, arguments), timeout=timeout + _CLOSE_TIMEOUT_S
+                connection.call(tool_name, arguments),
+                timeout=timeout + _CLOSE_TIMEOUT_S,
+                cancel=cancel,
             )
-        except MCPConnectionError:
+        except (MCPConnectionError, TurnInterrupted):
             raise
         except (TimeoutError, asyncio.TimeoutError) as exc:
             raise MCPConnectionError(

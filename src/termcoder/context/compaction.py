@@ -9,6 +9,16 @@ lost and resuming a session still has the complete record.
 Compaction always cuts on turn boundaries (a turn starts with a user message),
 which guarantees that an assistant message carrying tool calls is never
 separated from its tool-result messages.
+
+A cheaper step runs before compaction: clearing old tool results. Tool output
+(file contents, command output, search hits) is most of what fills a context,
+and it is rarely needed again once the model has acted on it. When the context
+passes a lower threshold, the results of tool calls in all but the most recent
+turns are replaced, in what the model is sent, by a short placeholder. The
+calls themselves and everything the model and the user said stay in place.
+Clearing moves forward only when the threshold is passed again, so the
+conversation prefix stays stable in between and provider prompt caches keep
+working. Like compaction, it never alters the transcript on disk.
 """
 
 from __future__ import annotations
@@ -31,6 +41,26 @@ _SUMMARY_SYSTEM_PROMPT = (
 )
 
 
+# Tool results shorter than this are left alone: clearing them saves nothing.
+_MIN_CLEARABLE_CHARS = 400
+
+# Results of these tools are never cleared. The task list is small and the
+# model needs its latest state.
+_NEVER_CLEARED_TOOLS = frozenset({"update_todos"})
+
+# How many saved outputs from summarized turns are listed for the model.
+_MAX_LISTED_OUTPUTS = 20
+
+
+@dataclass
+class ClearingResult:
+    """A record of one round of clearing old tool results."""
+
+    cleared_results: int
+    before_tokens: int
+    after_tokens: int
+
+
 @dataclass
 class CompactionResult:
     """A record of one compaction, for reporting to the user."""
@@ -42,6 +72,42 @@ class CompactionResult:
 
 def _is_turn_start(message: dict) -> bool:
     return message.get("role") == "user"
+
+
+def _tool_names_by_call_id(messages: list[dict]) -> dict[str, str]:
+    """Map each tool call id to the name of the tool that was called."""
+    names: dict[str, str] = {}
+    for message in messages:
+        for call in message.get("tool_calls") or []:
+            names[call.get("id", "")] = call.get("function", {}).get("name", "")
+    return names
+
+
+def _is_clearable(message: dict, names: dict[str, str]) -> bool:
+    """Whether a message is a tool result worth replacing with a placeholder."""
+    if message.get("role") != "tool":
+        return False
+    content = message.get("content")
+    if not isinstance(content, str) or len(content) < _MIN_CLEARABLE_CHARS:
+        return False
+    return names.get(message.get("tool_call_id", ""), "") not in _NEVER_CLEARED_TOOLS
+
+
+def _cleared_placeholder(message: dict, saved_path: str | None) -> str:
+    """The text shown to the model in place of a cleared tool result."""
+    size = len(message.get("content") or "")
+    text = (
+        f"[This tool result ({size:,} characters) was cleared to save context "
+        "space."
+    )
+    if saved_path:
+        text += (
+            f" The complete output is saved in the file {saved_path}; read the "
+            "part you need with read_file and a line range.]"
+        )
+    else:
+        text += " Call the tool again if you need it.]"
+    return text
 
 
 def _render_transcript(messages: list[dict]) -> str:
@@ -79,7 +145,13 @@ class ContextManager:
         summarizer=None,
         token_counter: TokenCounter | None = None,
         system_prompt_tokens: int | None = None,
+        clear_tool_results: bool = False,
+        clear_threshold: float = 0.6,
+        clear_after_turns: int = 3,
     ):
+        self._clear_tool_results = clear_tool_results
+        self._clear_threshold = clear_threshold
+        self._clear_after_turns = max(1, clear_after_turns)
         self._auto_compact = auto_compact
         self._threshold = compact_threshold
         self._keep_recent_turns = max(1, keep_recent_turns)
@@ -95,8 +167,116 @@ class ContextManager:
         return session.meta.summary
 
     def tail_messages(self, session: Session) -> list[dict]:
-        """Return the verbatim messages not covered by the summary."""
-        return session.messages[session.meta.summary_through :]
+        """Return the messages not covered by the summary, as the model sees them.
+
+        They are verbatim except for old tool results that have been cleared.
+        """
+        start = session.meta.summary_through
+        return self._with_cleared_results(session, session.messages[start:], start)
+
+    # Clearing old tool results
+
+    @property
+    def clears_tool_results(self) -> bool:
+        return self._clear_tool_results
+
+    def set_clear_tool_results(self, enabled: bool) -> None:
+        """Switch clearing on or off for the rest of the session.
+
+        Switching it off leaves results that were already cleared as they
+        are, so what the model sees does not change behind its back.
+        """
+        self._clear_tool_results = bool(enabled)
+
+    @property
+    def clear_after_turns(self) -> int:
+        return self._clear_after_turns
+
+    def maybe_clear(self, session: Session) -> ClearingResult | None:
+        """Clear tool results of older turns when the context is filling up.
+
+        Does nothing while the context is under the clearing threshold, when
+        there are not more turns than are always kept, or when the older turns
+        hold nothing worth clearing.
+        """
+        if not self._clear_tool_results or not self._context_window:
+            return None
+        before = self.estimate_tokens(session)
+        if before <= int(self._context_window * self._clear_threshold):
+            return None
+        start = session.meta.summary_through
+        pending = session.messages[start:]
+        turn_starts = [i for i, message in enumerate(pending) if _is_turn_start(message)]
+        if len(turn_starts) <= self._clear_after_turns:
+            return None
+        through = start + turn_starts[-self._clear_after_turns]
+        previous = max(session.meta.cleared_through, start)
+        if through <= previous:
+            return None
+        names = _tool_names_by_call_id(pending)
+        newly_cleared = sum(
+            1
+            for message in pending[previous - start : through - start]
+            if _is_clearable(message, names)
+        )
+        if not newly_cleared:
+            return None
+        session.set_cleared_through(through)
+        return ClearingResult(
+            cleared_results=newly_cleared,
+            before_tokens=before,
+            after_tokens=self.estimate_tokens(session),
+        )
+
+    def _with_cleared_results(
+        self, session: Session, messages: list[dict], offset: int
+    ) -> list[dict]:
+        """Replace cleared tool results with placeholders, leaving the rest."""
+        through = session.meta.cleared_through
+        if through <= offset:
+            return messages
+        names = _tool_names_by_call_id(messages)
+        saved = {
+            entry.get("message_index"): entry.get("path")
+            for entry in session.meta.saved_outputs
+        }
+        shown: list[dict] = []
+        for position, message in enumerate(messages):
+            index = offset + position
+            if index < through and _is_clearable(message, names):
+                message = {
+                    **message,
+                    "content": _cleared_placeholder(message, saved.get(index)),
+                }
+            shown.append(message)
+        return shown
+
+    def saved_outputs_text(self, session: Session) -> str | None:
+        """List saved output files whose tool results are no longer in context.
+
+        Once the turn that produced a saved file has been summarized, nothing
+        in the conversation mentions the file any more. This list is added to
+        the system message so the model can still find it.
+        """
+        through = session.meta.summary_through
+        gone = [
+            entry
+            for entry in session.meta.saved_outputs
+            if int(entry.get("message_index", 0)) < through
+        ]
+        if not gone:
+            return None
+        lines = [
+            "Long tool outputs from earlier in this session were saved to these "
+            "files. Read the part you need with read_file and a line range:"
+        ]
+        for entry in gone[-_MAX_LISTED_OUTPUTS:]:
+            about = entry.get("about") or entry.get("tool", "")
+            lines.append(
+                f"- {entry.get('path')} ({entry.get('lines', '?')} lines): "
+                f"{entry.get('tool', 'tool')} {about}".rstrip()
+            )
+        return "\n".join(lines)
 
     def estimate_tokens(self, session: Session) -> int:
         """Estimate the token size of the current working context."""
@@ -157,7 +337,9 @@ class ContextManager:
         if cut <= 0:
             return None
 
-        to_summarize = pending[:cut]
+        # Summarize what the model was seeing: results already cleared stay
+        # cleared, which keeps the summary request small.
+        to_summarize = self._with_cleared_results(session, pending[:cut], start)
         before_tokens = self.estimate_tokens(session)
         summary = self._summarize(session.meta.summary, to_summarize, instructions)
         if not summary:

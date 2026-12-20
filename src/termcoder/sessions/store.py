@@ -90,6 +90,26 @@ class Session:
         self._meta.summary_through = through
         self._write_meta()
 
+    def set_cleared_through(self, through: int) -> None:
+        """Record that tool results before message ``through`` are cleared."""
+        self._meta.cleared_through = through
+        self._write_meta()
+
+    def add_saved_output(self, entry: dict) -> None:
+        """Remember a tool output that was saved to a file."""
+        self._meta.saved_outputs.append(entry)
+        self._write_meta()
+
+    def set_todos(self, todos: list[dict]) -> None:
+        """Store the agent's current task list."""
+        self._meta.todos = list(todos)
+        self._write_meta()
+
+    @property
+    def message_count(self) -> int:
+        """How many messages the transcript holds."""
+        return len(self._messages)
+
     def _write_meta(self) -> None:
         self._meta_path.write_text(
             json.dumps(self._meta.to_dict(), ensure_ascii=True, indent=2),

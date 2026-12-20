@@ -37,12 +37,15 @@ class RunCommandArgs(BaseModel):
     )
 
 
-def _for_model(text: str) -> str:
+def _shortened(text: str) -> str:
     return trim_output(text, MAX_OUTPUT_HEAD_CHARS, MAX_OUTPUT_TAIL_CHARS)
 
 
-def _format_result(result: CommandResult) -> str:
+def _format_result(result: CommandResult, shorten: bool = True) -> str:
+    _for_model = _shortened if shorten else str.rstrip
     parts = [f"Exit code: {result.returncode}"]
+    if result.interrupted:
+        parts.append("The user interrupted the command and it was stopped.")
     if result.timed_out:
         parts.append("The command timed out and was stopped.")
     if result.oom_killed:
@@ -68,6 +71,7 @@ class RunCommandTool(MutatingTool):
         "host."
     )
     args_model = RunCommandArgs
+    save_long_output = True
 
     def __init__(self, runner: CommandRunner | None = None, workspace_root: Path | None = None):
         self._runner = runner or HostCommandRunner(workspace_root or Path.cwd())
@@ -97,22 +101,35 @@ class RunCommandTool(MutatingTool):
     def _apply(
         self, args: RunCommandArgs, context: ToolContext, preview: ToolPreview
     ) -> ToolResult:
-        result = self._runner.run(args.command, args.timeout_seconds)
+        if context.cancel is not None:
+            result = self._runner.run(
+                args.command, args.timeout_seconds, cancel=context.cancel
+            )
+        else:
+            result = self._runner.run(args.command, args.timeout_seconds)
         if result.error:
             return ToolResult(
                 content=f"Could not run the command: {result.error}",
                 ok=False,
                 display="error",
             )
-        display = "timeout" if result.timed_out else f"{result.backend} exit {result.returncode}"
+        if result.interrupted:
+            display = "interrupted"
+        elif result.timed_out:
+            display = "timeout"
+        else:
+            display = f"{result.backend} exit {result.returncode}"
+        content = _format_result(result)
+        full = _format_result(result, shorten=False)
         streams = tuple(
             (label, text)
             for label, text in (("stdout", result.stdout), ("stderr", result.stderr))
             if text.strip()
         )
         return ToolResult(
-            content=_format_result(result),
+            content=content,
             ok=result.ok,
             display=display,
             streams=streams,
+            full_content=full if len(full) > len(content) else None,
         )

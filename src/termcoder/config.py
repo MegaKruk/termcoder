@@ -23,6 +23,7 @@ CONFIG_FILENAME = "config.toml"
 SESSIONS_DIRNAME = "sessions"
 SNAPSHOTS_DIRNAME = "snapshots"
 CACHE_DIRNAME = "cache"
+OUTPUTS_DIRNAME = "outputs"
 HISTORY_FILENAME = "repl_history"
 
 # Model families that no longer accept sampling parameters such as
@@ -235,12 +236,23 @@ class ContextSettings:
     summaries. The summary request is the largest single prompt the tool ever
     sends, so pointing it at a cheap model saves real money on cloud providers.
     When unset, the active model summarizes.
+
+    Before compaction, old tool results can be cleared: once the context is
+    fuller than ``clear_threshold``, the results of tool calls in all but the
+    last ``clear_after_turns`` turns are replaced by short placeholders in
+    what the model is sent. ``clear_tool_results`` switches that off and on.
+    ``save_long_outputs`` controls whether the complete output of a command
+    or external tool is written to a file when it has to be shortened.
     """
 
     auto_compact: bool = True
     compact_threshold: float = 0.8
     keep_recent_turns: int = 3
     summary_model: str | None = None
+    clear_tool_results: bool = True
+    clear_threshold: float = 0.6
+    clear_after_turns: int = 3
+    save_long_outputs: bool = True
 
 
 @dataclass(frozen=True)
@@ -426,6 +438,14 @@ class AppConfig:
     enable_undo: bool = True
     show_usage: bool = True
     show_thinking: bool = False
+    # How many read-only tool calls from one model step may run at the same
+    # time. 1 runs them one after another.
+    max_parallel_tools: int = 4
+    # Whether Esc stops a running turn and typing during a turn is queued.
+    interrupt_keys: bool = True
+    # Whether the task-list tool is available from the start of a session.
+    # It can also be switched on during a session with /todo.
+    todo_tool: bool = False
     sandbox: SandboxSettings = field(default_factory=SandboxSettings)
     command_output: CommandOutputSettings = field(
         default_factory=CommandOutputSettings
@@ -470,6 +490,11 @@ class AppConfig:
     def snapshots_dir(self) -> Path:
         """Directory holding file snapshots used for undo."""
         return self.config_dir / SNAPSHOTS_DIRNAME
+
+    @property
+    def outputs_dir(self) -> Path:
+        """Directory holding long tool outputs saved for the model to read."""
+        return self.config_dir / OUTPUTS_DIRNAME
 
     @property
     def cache_dir(self) -> Path:
@@ -606,7 +631,38 @@ def _context_from_toml(raw: dict) -> ContextSettings:
         compact_threshold=float(raw.get("compact_threshold", base.compact_threshold)),
         keep_recent_turns=int(raw.get("keep_recent_turns", base.keep_recent_turns)),
         summary_model=str(summary_model) if summary_model else None,
+        clear_tool_results=bool(raw.get("clear_tool_results", base.clear_tool_results)),
+        clear_threshold=_fraction(
+            raw.get("clear_threshold", base.clear_threshold), "context.clear_threshold"
+        ),
+        clear_after_turns=_at_least_one(
+            raw.get("clear_after_turns", base.clear_after_turns),
+            "context.clear_after_turns",
+        ),
+        save_long_outputs=bool(raw.get("save_long_outputs", base.save_long_outputs)),
     )
+
+
+def _fraction(value: object, name: str) -> float:
+    """Read a setting that must be a fraction above 0 and at most 1."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a number between 0 and 1.") from exc
+    if not 0 < number <= 1:
+        raise ConfigError(f"{name} must be above 0 and at most 1.")
+    return number
+
+
+def _at_least_one(value: object, name: str) -> int:
+    """Read a setting that must be a whole number of 1 or more."""
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a whole number.") from exc
+    if number < 1:
+        raise ConfigError(f"{name} must be 1 or more.")
+    return number
 
 
 def _web_search_from_toml(raw: dict) -> WebSearchSettings:
@@ -760,6 +816,11 @@ def load_config(workspace: Path, model_override: str | None = None) -> AppConfig
         enable_undo=bool(data.get("enable_undo", True)),
         show_usage=bool(data.get("show_usage", True)),
         show_thinking=bool(data.get("show_thinking", False)),
+        max_parallel_tools=_at_least_one(
+            data.get("max_parallel_tools", 4), "max_parallel_tools"
+        ),
+        interrupt_keys=bool(data.get("interrupt_keys", True)),
+        todo_tool=bool(data.get("todo_tool", False)),
         sandbox=_sandbox_from_toml(data.get("sandbox") or {}),
         command_output=_command_output_from_toml(data.get("command_output") or {}),
         context=_context_from_toml(data.get("context") or {}),

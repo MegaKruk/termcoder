@@ -33,3 +33,14 @@ class MalformedModelOutputError(ProviderError):
     Typically caused by small local models emitting invalid tool-call JSON.
     The failure is usually nondeterministic, so callers may retry the request.
     """
+
+
+class TurnInterrupted(TermcoderError):
+    """Raised to unwind a turn the user asked to stop.
+
+    It is not a failure: the session stays usable and whatever the turn had
+    completed so far is kept.
+    """
+
+    def __init__(self, message: str = "The turn was interrupted."):
+        super().__init__(message)

@@ -24,6 +24,7 @@ from collections.abc import Callable
 from pydantic import BaseModel, ValidationError
 
 from ..approval.types import ApprovalRequest, Approver
+from ..cancel import CancelToken
 from ..errors import ToolError
 from ..snapshots.store import NullSnapshotStore, Snapshots
 from ..workspace.paths import WorkspaceGuard
@@ -45,6 +46,9 @@ class ToolContext:
     approver: Approver
     emit: Callable[[str], None] = _noop_emit
     snapshots: Snapshots = field(default_factory=NullSnapshotStore)
+    # Set by the agent for the length of a turn. Tools that can run for a
+    # long time watch it and stop early when the user interrupts the turn.
+    cancel: CancelToken | None = None
 
 
 @dataclass
@@ -55,13 +59,16 @@ class ToolResult:
     short, human-friendly summary for the terminal. ``streams`` optionally
     carries raw terminal output as (label, text) pairs, for example
     ("stdout", "...") and ("stderr", "..."), which the terminal can show to the
-    user when command output display is switched on.
+    user when command output display is switched on. ``full_content`` is set
+    by a tool that shortened its own output: it holds the unshortened text, so
+    the agent can save it to a file the model can read back.
     """
 
     content: str
     ok: bool = True
     display: str | None = None
     streams: tuple[tuple[str, str], ...] = ()
+    full_content: str | None = None
 
     @classmethod
     def rejected(cls, note: str) -> "ToolResult":
@@ -102,6 +109,13 @@ class Tool(ABC):
     description: str
     args_model: type[BaseModel]
     is_read_only: bool = True
+    # Whether several calls to this tool may run at the same time. Only tools
+    # that change nothing and need no approval prompt qualify.
+    parallel_safe: bool = False
+    # Whether output too long for the context is saved to a file the model
+    # can read back. For tools whose output cannot simply be asked for again
+    # in a narrower form.
+    save_long_output: bool = False
 
     def schema(self) -> dict:
         """Return the OpenAI-style function schema for this tool.
@@ -142,6 +156,7 @@ class ReadOnlyTool(Tool):
     """A tool that cannot change anything and so runs without approval."""
 
     is_read_only = True
+    parallel_safe = True
 
     def execute(self, args: BaseModel, context: ToolContext) -> ToolResult:
         return self._run(args, context)

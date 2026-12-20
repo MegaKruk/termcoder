@@ -18,16 +18,46 @@ import secrets
 import shutil
 import signal
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from ..cancel import CancelToken
 from ..config import SandboxSettings
 from ..errors import ConfigError
 
 # Backstop added to the container wall-clock timeout for the host-side process,
 # so the host call does not give up before the container's own timeout fires.
 _HOST_TIMEOUT_SLACK_SECONDS = 15
+
+# How often a running command is checked for a request to stop it.
+_CANCEL_POLL_SECONDS = 0.1
+
+
+def _wait_for_process(
+    process: subprocess.Popen, timeout: float, cancel: CancelToken | None
+) -> tuple[str, str, str]:
+    """Wait for a process, giving up on a timeout or a request to stop.
+
+    Returns (stdout, stderr, state), where state is "done", "timeout" or
+    "interrupted". For the last two the process is still running and the
+    caller is responsible for stopping it. Retrying ``communicate`` after a
+    timeout loses no output, which is what makes polling safe.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "", "", "timeout"
+        step = remaining if cancel is None else min(remaining, _CANCEL_POLL_SECONDS)
+        try:
+            stdout, stderr = process.communicate(timeout=step)
+        except subprocess.TimeoutExpired:
+            if cancel is not None and cancel.tripped:
+                return "", "", "interrupted"
+            continue
+        return stdout or "", stderr or "", "done"
 
 
 def _process_creation_kwargs() -> dict:
@@ -98,19 +128,6 @@ def _popen_invocation(command: str) -> tuple[object, bool]:
     return command, True
 
 
-def _partial_output(captured: str | bytes | None) -> str:
-    """Decode the output a timed-out subprocess had produced so far.
-
-    ``subprocess.TimeoutExpired`` carries the partial output as bytes even in
-    text mode on some platforms, so both shapes are accepted.
-    """
-    if captured is None:
-        return ""
-    if isinstance(captured, bytes):
-        return captured.decode("utf-8", errors="replace")
-    return captured
-
-
 @dataclass
 class CommandResult:
     """The outcome of running a single command."""
@@ -122,11 +139,17 @@ class CommandResult:
     timed_out: bool = False
     oom_killed: bool = False
     error: str | None = None
+    interrupted: bool = False
 
     @property
     def ok(self) -> bool:
         """True when the command ran to completion successfully."""
-        return self.returncode == 0 and not self.timed_out and self.error is None
+        return (
+            self.returncode == 0
+            and not self.timed_out
+            and not self.interrupted
+            and self.error is None
+        )
 
 
 class CommandRunner(Protocol):
@@ -154,8 +177,14 @@ class CommandRunner(Protocol):
         """
         ...
 
-    def run(self, command: str, timeout: int) -> CommandResult:
-        """Run a command and return its result."""
+    def run(
+        self, command: str, timeout: int, cancel: CancelToken | None = None
+    ) -> CommandResult:
+        """Run a command and return its result.
+
+        When ``cancel`` trips while the command is running, the command is
+        stopped and the result is marked as interrupted.
+        """
         ...
 
 
@@ -184,8 +213,10 @@ class HostCommandRunner:
     def environment_for_model(self) -> str | None:
         return None
 
-    def run(self, command: str, timeout: int) -> CommandResult:
-        """Run the command, killing the whole process tree on timeout.
+    def run(
+        self, command: str, timeout: int, cancel: CancelToken | None = None
+    ) -> CommandResult:
+        """Run the command, killing the whole process tree on timeout or stop.
 
         ``subprocess.run(timeout=...)`` only kills the immediate child; any
         background children it spawned would survive. On POSIX the child starts
@@ -205,20 +236,26 @@ class HostCommandRunner:
             **creation,
         )
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            stdout, stderr, state = _wait_for_process(process, timeout, cancel)
+        except BaseException:
+            # Ctrl-C or any other abrupt exit must not leave the command
+            # running behind the session's back.
+            self._kill_tree(process)
+            raise
+        if state != "done":
             stdout, stderr = self._kill_tree(process)
             return CommandResult(
-                returncode=124,
+                returncode=130 if state == "interrupted" else 124,
                 stdout=stdout,
                 stderr=stderr,
                 backend=self.backend,
-                timed_out=True,
+                timed_out=state == "timeout",
+                interrupted=state == "interrupted",
             )
         return CommandResult(
             returncode=process.returncode,
-            stdout=stdout or "",
-            stderr=stderr or "",
+            stdout=stdout,
+            stderr=stderr,
             backend=self.backend,
         )
 
@@ -282,15 +319,21 @@ class ContainerCommandRunner:
             "commands, so packages installed by one command are gone in the next."
         )
 
-    def run(self, command: str, timeout: int) -> CommandResult:
+    def run(
+        self, command: str, timeout: int, cancel: CancelToken | None = None
+    ) -> CommandResult:
         name = f"termcoder-{secrets.token_hex(4)}"
         argv = self._build_argv(command, name)
         try:
-            completed = subprocess.run(
+            # The engine gets its own process group, like a host command, so
+            # that stopping it also stops any helper it started. A helper left
+            # behind would keep the output pipes open and delay the stop.
+            process = subprocess.Popen(
                 argv,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=timeout + _HOST_TIMEOUT_SLACK_SECONDS,
+                **_process_creation_kwargs(),
             )
         except FileNotFoundError:
             return CommandResult(
@@ -300,25 +343,40 @@ class ContainerCommandRunner:
                 backend=self._engine,
                 error=f"'{self._engine}' was not found on PATH.",
             )
-        except subprocess.TimeoutExpired as exc:
-            self._force_remove(name)
+        try:
+            stdout, stderr, state = _wait_for_process(
+                process, timeout + _HOST_TIMEOUT_SLACK_SECONDS, cancel
+            )
+        except BaseException:
+            self._stop_container(name, process)
+            raise
+        if state != "done":
+            stdout, stderr = self._stop_container(name, process)
             return CommandResult(
-                returncode=124,
-                stdout=_partial_output(exc.stdout),
-                stderr=_partial_output(exc.stderr),
+                returncode=130 if state == "interrupted" else 124,
+                stdout=stdout,
+                stderr=stderr,
                 backend=self._engine,
-                timed_out=True,
+                timed_out=state == "timeout",
+                interrupted=state == "interrupted",
             )
         # A 137 exit code is SIGKILL, which for a memory-limited container is
         # most often the out-of-memory killer.
-        oom = completed.returncode == 137
+        oom = process.returncode == 137
         return CommandResult(
-            returncode=completed.returncode,
-            stdout=completed.stdout or "",
-            stderr=completed.stderr or "",
+            returncode=process.returncode,
+            stdout=stdout,
+            stderr=stderr,
             backend=self._engine,
             oom_killed=oom,
         )
+
+    def _stop_container(
+        self, name: str, process: subprocess.Popen
+    ) -> tuple[str, str]:
+        """Remove the container, end the engine process, return partial output."""
+        self._force_remove(name)
+        return HostCommandRunner._kill_tree(process)
 
     def _build_argv(self, command: str, name: str) -> list[str]:
         """Assemble the container run command.

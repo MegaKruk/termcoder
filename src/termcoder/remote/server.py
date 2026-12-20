@@ -191,6 +191,8 @@ def make_client_message_handler(
             )
         elif kind == "set_thinking":
             set_thinking(bool(message.get("enabled", False)))
+        elif kind == "interrupt":
+            bus.request_interrupt()
 
     return handle
 

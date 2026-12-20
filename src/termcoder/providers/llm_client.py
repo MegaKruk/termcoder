@@ -27,7 +27,7 @@ from typing import Any
 
 from ..config import ModelConfig
 from ..context.tokens import TokenCounter
-from ..errors import MalformedModelOutputError, ProviderError
+from ..errors import MalformedModelOutputError, ProviderError, TurnInterrupted
 from ..llm.thinking import ThinkingFilter, has_thinking_markup, split_thinking
 from .usage import UsageTracker
 
@@ -110,6 +110,18 @@ def _strip_message_thinking(message: Any) -> str:
     return thinking
 
 
+def _close_stream(stream: Any) -> None:
+    """Close a response stream that is being abandoned, tolerating any shape."""
+    close = getattr(stream, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except Exception:
+        # The connection is being dropped anyway.
+        pass
+
+
 def _is_malformed_output(exc: Exception) -> bool:
     """Decide whether a provider failure was unparseable model output.
 
@@ -156,12 +168,15 @@ class LLMClient:
         tools: list[dict] | None = None,
         on_text: Callable[[str], None] | None = None,
         on_thinking: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> CompletionResult:
         """Run a completion, streaming output through callbacks when enabled.
 
         Visible tokens are delivered to ``on_text`` and any reasoning tokens to
         ``on_thinking``. Reasoning is stripped from the stored message so it is
-        never persisted or replayed.
+        never persisted or replayed. ``should_stop`` is asked before every
+        streamed chunk; once it returns True the stream is closed, which ends
+        generation on the server, and :class:`TurnInterrupted` is raised.
         """
         kwargs = self._config.to_completion_kwargs()
         if tools:
@@ -170,11 +185,13 @@ class LLMClient:
         try:
             if self._stream:
                 result = self._complete_streaming(
-                    prepared, kwargs, on_text, on_thinking
+                    prepared, kwargs, on_text, on_thinking, should_stop
                 )
             else:
                 result = self._complete_blocking(prepared, kwargs, on_thinking)
-        except ProviderError:
+                if should_stop is not None and should_stop():
+                    raise TurnInterrupted()
+        except (ProviderError, TurnInterrupted):
             raise
         except Exception as exc:  # surface any provider failure uniformly
             if _is_malformed_output(exc):
@@ -228,15 +245,28 @@ class LLMClient:
         kwargs: dict,
         on_text: Callable[[str], None] | None,
         on_thinking: Callable[[str], None] | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> CompletionResult:
         import litellm
 
         chunks: list[Any] = []
         thinking_filter = ThinkingFilter()
         stream = litellm.completion(messages=messages, stream=True, **kwargs)
-        for chunk in stream:
-            chunks.append(chunk)
-            self._route_chunk(chunk, thinking_filter, on_text, on_thinking)
+        finished = False
+        try:
+            for chunk in stream:
+                if should_stop is not None and should_stop():
+                    raise TurnInterrupted()
+                chunks.append(chunk)
+                self._route_chunk(chunk, thinking_filter, on_text, on_thinking)
+            finished = True
+        finally:
+            if not finished:
+                # Closing the stream drops the connection, which is what makes
+                # the server stop generating.
+                _close_stream(stream)
+        if should_stop is not None and should_stop():
+            raise TurnInterrupted()
         self._flush_thinking(thinking_filter, on_text, on_thinking)
         if not chunks:
             raise ProviderError("The model returned an empty response.")
