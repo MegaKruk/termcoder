@@ -32,17 +32,48 @@ _REMOTE_OPTION = typer.Option(
     "--remote/--no-remote",
     help="Start the LAN remote control server for this session.",
 )
+_SHOW_OUTPUT_OPTION = typer.Option(
+    None,
+    "--show-output/--no-show-output",
+    help="Show the output of commands the agent runs, not just the exit code.",
+)
+_SANDBOX_OPTION = typer.Option(
+    None,
+    "--sandbox/--no-sandbox",
+    help=(
+        "--no-sandbox runs the agent's commands directly on this machine "
+        "instead of in the sandbox container. Unsafe: review every command."
+    ),
+)
 
 
 def _workspace(path: Path | None) -> Path:
     return (path or Path.cwd()).resolve()
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        from . import __version__
+
+        typer.echo(f"termcoder {__version__}")
+        raise typer.Exit()
+
+
 @app.callback(invoke_without_command=True)
-def main(ctx: typer.Context) -> None:
+def main(
+    ctx: typer.Context,
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        help="Show the termcoder version and exit.",
+        callback=_print_version,
+        is_eager=True,
+    ),
+) -> None:
     """Start interactive chat when no subcommand is given."""
     if ctx.invoked_subcommand is None:
-        chat(workspace=None, model=None, remote=None)
+        chat(workspace=None, model=None, remote=None, show_output=None, sandbox=None)
 
 
 @app.command()
@@ -50,6 +81,8 @@ def chat(
     workspace: Path | None = _WORKSPACE_OPTION,
     model: str | None = _MODEL_OPTION,
     remote: bool | None = _REMOTE_OPTION,
+    show_output: bool | None = _SHOW_OUTPUT_OPTION,
+    sandbox: bool | None = _SANDBOX_OPTION,
 ) -> None:
     """Start an interactive coding session."""
     from .config_env import load_env_file
@@ -67,6 +100,14 @@ def chat(
         raise typer.Exit(code=1)
     if remote is not None:
         config = replace(config, remote=replace(config.remote, enabled=remote))
+    if show_output is not None:
+        config = replace(
+            config, command_output=replace(config.command_output, show=show_output)
+        )
+    if sandbox is False:
+        config = replace(config, sandbox=replace(config.sandbox, backend="host"))
+    elif sandbox is True and config.sandbox.backend.lower() == "host":
+        config = replace(config, sandbox=replace(config.sandbox, backend="auto"))
     run_repl(config)
 
 

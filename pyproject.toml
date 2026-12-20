@@ -1,51 +1,65 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.28"]
 build-backend = "hatchling.build"
 
 [project]
 name = "termcoder"
-version = "0.7.1"
+version = "0.8.0"
 description = "Privacy-first, terminal-native agentic coding assistant."
 readme = "README.md"
 requires-python = ">=3.14"
 license = { text = "Apache-2.0" }
 authors = [{ name = "termcoder contributors" }]
 dependencies = [
-    "litellm>=1.55,<2",
-    "pydantic>=2.12",
-    "prompt_toolkit>=3.0",
-    "rich>=13.7",
-    "typer>=0.12",
-    # Repository map. The language pack is pinned below 1.0 on purpose:
-    # 1.x releases download parsers from GitHub at runtime, which breaks
-    # offline use and conflicts with the privacy-first principle. The 0.x
-    # line bundles all parsers in the wheel.
-    "tree-sitter>=0.23,<0.26",
-    "tree-sitter-language-pack>=0.13,<1",
-    # MCP client for connecting to external tool servers over stdio.
-    "mcp>=1.27,<2",
+    # LiteLLM had malicious releases published to PyPI in 2026: 1.82.7 and
+    # 1.82.8 (March) and 1.107.0 (October). The floor is above the first two
+    # and the third is excluded by name. For a reproducible, hash-checked
+    # install use constraints.txt (see the README).
+    "litellm>=1.114.2,!=1.107.0,<2",
+    "pydantic>=2.12,<3",
+    "prompt_toolkit>=3.0.52,<4",
+    "rich>=15,<16",
+    "typer>=0.29.5,<0.30",
+    # Repository map. Each grammar is its own wheel with the compiled parser
+    # inside, so nothing is downloaded at runtime. The all-in-one
+    # tree-sitter-language-pack is avoided on purpose: its 1.x and 2.x releases
+    # fetch parsers from the network on first use, which breaks offline use
+    # and conflicts with the privacy-first principle.
+    "tree-sitter>=0.25.2,<0.28",
+    "tree-sitter-python>=0.25,<0.26",
+    "tree-sitter-javascript>=0.25,<0.26",
+    "tree-sitter-typescript>=0.23.2,<0.24",
+    "tree-sitter-go>=0.25,<0.26",
+    "tree-sitter-rust>=0.24,<0.25",
+    "tree-sitter-java>=0.23.5,<0.24",
+    "tree-sitter-c>=0.24,<0.25",
+    "tree-sitter-cpp>=0.23.4,<0.24",
+    # MCP client (SDK 2.x), for connecting to external tool servers. It speaks
+    # both the 2026-07-28 protocol revision and the older handshake.
+    "mcp>=2.4,<3",
     # Required by litellm.search provider initialization (the Brave search
     # config imports dateutil at module load, even when another provider such
     # as SearXNG is selected).
-    "python-dateutil>=2.8",
+    "python-dateutil>=2.9.0.post0,<5",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+# httpx2 is what Starlette's test client now uses (the remote server tests).
+dev = ["pytest>=9.0,<10", "httpx2>=2.10"]
 # Optional: a closer token estimate for compaction. termcoder falls back to a
 # character-based estimate when tiktoken is not installed, so this is not
 # required.
-tokenizers = ["tiktoken>=0.7"]
+tokenizers = ["tiktoken>=0.12,<0.15"]
 # Optional: local semantic code search. Pulls in LanceDB (an embedded vector
 # database). Embeddings come from a local Ollama model by default, so code
 # never leaves the machine. Without this extra, semantic search stays off and
 # the rest of termcoder is unaffected.
-semantic = ["lancedb>=0.13", "pyarrow>=15"]
+semantic = ["lancedb>=0.33,<0.43", "pyarrow>=24,<27"]
 # Optional: LAN remote control. Starts a small local web server so a phone on
 # the same network can watch the session, send messages, and answer approval
 # prompts. Without this extra, the --remote flag reports that the dependencies
 # are missing and the rest of termcoder is unaffected.
-remote = ["starlette>=0.37", "uvicorn>=0.27", "websockets>=12"]
+remote = ["starlette>=1.3.1,<2", "uvicorn>=0.49,<0.59", "websockets>=16,<18"]
 
 [project.scripts]
 termcoder = "termcoder.cli:app"
